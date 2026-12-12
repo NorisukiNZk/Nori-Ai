@@ -1,0 +1,15 @@
+{
+  "name": "nori-ai",
+  "version": "1.0.0",
+  "description": "Local AI workspace agent powered by llama-server (GGUF) and OpenAI-compatible backends.",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test test/core.test.js",
+    "build:exe": "dotnet publish desktop/NoriAI.csproj -c Release -r win-x64 --no-self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o desktop/publish && node -e \"import('node:fs').then(fs => fs.copyFileSync('desktop/publish/NoriAI.exe','NoriAI.exe'))\""
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

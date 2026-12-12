@@ -1,0 +1,44 @@
+<Window x:Class="NoriAI.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="Nori AI"
+        Icon="pack://application:,,,/nori-icon.png"
+        Width="1360"
+        Height="860"
+        MinWidth="820"
+        MinHeight="580"
+        WindowStartupLocation="CenterScreen"
+        Background="#161719">
+    <Grid>
+        <wv2:WebView2 x:Name="WebView" Visibility="Collapsed" />
+
+        <Border x:Name="StatusOverlay" Background="#161719" Padding="32">
+            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="520">
+                <TextBlock x:Name="StatusTitle"
+                           Text="Memulai Nori AI..."
+                           FontFamily="Segoe UI"
+                           FontSize="20"
+                           FontWeight="SemiBold"
+                           Foreground="#DFDFE3" />
+                <TextBlock x:Name="StatusDetail"
+                           Margin="0,8,0,0"
+                           Text="Menyiapkan server lokal dan antarmuka WebView2."
+                           FontFamily="Segoe UI"
+                           FontSize="14"
+                           Foreground="#8E939E"
+                           TextWrapping="Wrap" />
+                <Button x:Name="CloseOnErrorButton"
+                        Content="Tutup Aplikasi"
+                        Visibility="Collapsed"
+                        Margin="0,18,0,0"
+                        Padding="16,9"
+                        HorizontalAlignment="Left"
+                        Background="#285948"
+                        Foreground="#F4F6F5"
+                        BorderThickness="0"
+                        Click="OnCloseClicked" />
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

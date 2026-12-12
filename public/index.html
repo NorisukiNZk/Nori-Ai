@@ -1,0 +1,759 @@
+<!doctype html>
+<html lang="id" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nori AI Studio</title>
+  <link rel="icon" type="image/png" href="/nori-avatar.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    rel="stylesheet"
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
+    media="print"
+    onload="this.media='all'"
+  />
+  <noscript>
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
+    />
+  </noscript>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-workspace">Langsung ke area kerja utama</a>
+
+  <div class="studio-shell" id="appShell">
+    <div class="drawer-backdrop" id="sidebarBackdrop" hidden></div>
+    <div class="drawer-backdrop inspector-backdrop" id="inspectorBackdrop" hidden></div>
+
+    <div class="studio-body">
+      <!-- 1. ULTRA-SLIM 52PX ACTIVITY RAIL -->
+      <nav class="activity-rail" id="activityRail" aria-label="Navigasi utama Nori AI">
+        <div class="rail-top">
+          <div class="rail-brand" title="Nori AI Studio">
+            <img class="brand-avatar" src="/nori-avatar.png" alt="Nori AI" width="30" height="30" />
+          </div>
+
+          <button type="button" class="rail-btn active" data-view="chat" aria-current="page" aria-label="Workbench Agentic" title="Workbench">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              <path d="M4 5h16v11H8l-4 4V5z" />
+            </svg>
+          </button>
+
+          <button type="button" class="rail-btn" id="toggleSessionsBtn" aria-expanded="false" aria-controls="sidebar" aria-label="Buka atau tutup daftar sesi" title="Daftar Sesi Chat">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              <path d="M4 6h16M4 12h11M4 18h14" />
+            </svg>
+          </button>
+
+          <button type="button" class="rail-btn" id="railFilesBtn" aria-label="Buka penjelajah file" title="Explorer File">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              <path d="M3 6h6l2 2h10v11H3V6z" />
+            </svg>
+          </button>
+
+          <button type="button" class="rail-btn" id="railChangesBtn" aria-label="Buka antrean perubahan dan Undo" title="Changes &amp; Rollback">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              <path d="M7 7h10M7 12h6M7 17h10M16 10l3 2-3 2" />
+            </svg>
+            <span class="rail-badge mono" id="pendingProposalBadge" hidden>0</span>
+          </button>
+
+          <button type="button" class="rail-btn" id="railTerminalBtn" aria-label="Buka konsol perintah terminal" title="Terminal Agent">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              <rect x="3" y="5" width="18" height="14" rx="1" />
+              <path d="M7 10l3 2-3 2M12 14h5" />
+            </svg>
+            <span class="rail-badge neutral mono" id="railTerminalBadge" hidden>0</span>
+          </button>
+        </div>
+
+        <div class="rail-bottom">
+          <button type="button" class="rail-btn" id="railCommandBtn" aria-label="Buka Command Palette (Ctrl+K)" title="Command Palette (Ctrl+K)">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="M20 20l-3.5-3.5" />
+            </svg>
+          </button>
+
+          <button type="button" class="rail-btn" data-view="runtime" aria-label="Runtime dan GPU" title="Runtime &amp; GPU">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              <rect x="6" y="6" width="12" height="12" />
+              <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" />
+            </svg>
+            <span class="state-dot rail-dot" id="runtimeNavDot" data-state="stopped" aria-hidden="true"></span>
+          </button>
+
+          <button type="button" class="rail-btn" data-view="settings" aria-label="Pengaturan" title="Pengaturan">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16" />
+              <circle cx="9" cy="7" r="2" fill="currentColor" />
+              <circle cx="15" cy="12" r="2" fill="currentColor" />
+              <circle cx="11" cy="17" r="2" fill="currentColor" />
+            </svg>
+          </button>
+
+          <button type="button" class="rail-btn" id="railThemeToggleBtn" aria-label="Ganti tema Gelap atau Terang" title="Ganti Tema">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              <path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z" />
+            </svg>
+          </button>
+        </div>
+      </nav>
+
+      <!-- 2. COLLAPSIBLE SESSIONS DRAWER -->
+      <aside class="sidebar sessions-drawer" id="sidebar" aria-label="Daftar sesi percakapan">
+        <div class="sidebar-head">
+          <div class="brand-mark">
+            <span class="brand-name">Nori AI</span>
+            <span class="history-count-pill mono" id="historyCount">0</span>
+          </div>
+          <div class="pane-head-actions">
+            <button type="button" class="btn btn-primary btn-xs" id="newChatBtn" title="Buat sesi baru">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              <span>Baru</span>
+            </button>
+            <button type="button" class="icon-btn icon-btn-sm" id="collapseSidebarBtn" aria-label="Tutup panel sesi" title="Tutup panel sesi">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M15 6l-6 6 6 6" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <nav class="mobile-drawer-nav" aria-label="Navigasi seluler">
+          <button type="button" class="nav-item active" data-view="chat"><span>Workbench</span></button>
+          <button type="button" class="nav-item" id="navFilesShortcutBtn"><span>Files &amp; Diffs</span></button>
+          <button type="button" class="nav-item" data-view="runtime"><span>Runtime &amp; GPU</span></button>
+          <button type="button" class="nav-item" data-view="settings"><span>Pengaturan</span></button>
+        </nav>
+
+        <section class="history-section" aria-label="Riwayat sesi">
+          <div class="history-search-wrap">
+            <label for="historySearchInput" class="sr-only">Cari riwayat percakapan</label>
+            <input
+              type="search"
+              id="historySearchInput"
+              class="input input-sm"
+              placeholder="Cari sesi atau isi chat..."
+              autocomplete="off"
+            />
+          </div>
+          <div class="history-list" id="historyList" role="list"></div>
+        </section>
+
+        <footer class="sidebar-footer">
+          <button type="button" class="btn btn-outline btn-sm btn-full" id="memoryBtn" title="Kelola catatan memori persisten">
+            <span>Memori Persisten</span>
+          </button>
+
+          <div class="theme-switch" role="group" aria-label="Pilih tema warna">
+            <button type="button" class="theme-btn" id="themeLightBtn" data-theme-set="light" aria-pressed="false">
+              <span>Terang</span>
+            </button>
+            <button type="button" class="theme-btn active" id="themeDarkBtn" data-theme-set="dark" aria-pressed="true">
+              <span>Gelap</span>
+            </button>
+          </div>
+        </footer>
+      </aside>
+
+      <!-- 3. MAIN WORKSPACE AREA -->
+      <main class="workspace-main" id="main-workspace">
+        <header class="topbar">
+          <div class="topbar-left">
+            <button
+              type="button"
+              class="btn btn-ghost mobile-menu-btn"
+              id="mobileMenuBtn"
+              aria-label="Buka menu dan sesi"
+              aria-expanded="false"
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M4 6h16M4 12h16M4 18h16" />
+              </svg>
+              <span>Sesi</span>
+            </button>
+            <h1 class="topbar-title" id="topbarTitle">Chat baru</h1>
+            <button
+              type="button"
+              class="workspace-chip"
+              id="workspacePickTopBtn"
+              title="Pilih atau ubah folder kerja proyek"
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M3 6h6l2 2h10v11H3V6z" />
+              </svg>
+              <span id="workspaceTopLabel" class="mono">Pilih folder</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class="command-trigger"
+            id="openCommandPaletteBtn"
+            aria-label="Buka Command Palette (Ctrl+K)"
+            title="Cari file, sesi, atau aksi cepat (Ctrl+K)"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="M20 20l-3.5-3.5" />
+            </svg>
+            <span class="command-trigger-label">Cari file, sesi, atau perintah...</span>
+            <kbd class="kbd-chip mono">Ctrl+K</kbd>
+          </button>
+
+          <div class="topbar-right">
+            <button type="button" class="btn btn-ghost btn-sm topbar-action-compact" id="compactBtn" title="Ringkas pesan lama agar konteks tetap lega">
+              Compact
+            </button>
+            <button type="button" class="icon-btn icon-btn-sm" id="exportChatBtn" aria-label="Ekspor percakapan ke Markdown" title="Ekspor Markdown">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M12 3v12M7 10l5 5 5-5M4 20h16" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="btn btn-outline btn-sm inspector-toggle-btn active"
+              id="toggleInspectorBtn"
+              aria-expanded="true"
+              aria-controls="inspectorPane"
+              title="Buka atau tutup panel Inspector kanan"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="16" rx="1" />
+                <path d="M15 4v16" />
+              </svg>
+              <span class="inspector-toggle-text">Inspector</span>
+              <span class="nav-count mono" id="inspectorToggleCount" hidden>0</span>
+            </button>
+          </div>
+        </header>
+
+        <div class="toast-region" id="toastRegion" aria-live="polite" aria-atomic="true"></div>
+
+        <!-- VIEW 1: AGENTIC STUDIO WORKBENCH -->
+        <section class="view-pane active" id="view-chat" aria-label="Workbench Agentic">
+          <div class="workbench-split" id="workbenchSplit">
+            <div class="workbench-chat">
+              <div class="chat-scroll" id="chatScroll">
+                <div class="chat-column" id="chatColumn">
+                  <!-- Rendered dynamically -->
+                </div>
+              </div>
+
+              <div class="composer-shell">
+                <div class="bulk-proposal-bar" id="chatBulkProposalBar" hidden></div>
+
+                <div class="mention-popover" id="mentionPopover" role="dialog" aria-label="Sisipkan referensi file" hidden>
+                  <div class="mention-head">
+                    <label for="mentionSearchInput" class="sr-only">Cari file untuk disisipkan</label>
+                    <input type="search" id="mentionSearchInput" class="input input-sm mono" placeholder="Ketik nama file proyek..." autocomplete="off" />
+                    <button type="button" class="icon-btn icon-btn-sm" id="closeMentionBtn" aria-label="Tutup daftar file">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path d="M6 6l12 12M18 6L6 18" />
+                      </svg>
+                    </button>
+                  </div>
+                  <div class="mention-list" id="mentionList"></div>
+                </div>
+
+                <div class="composer-box" id="composerBox" data-mode="act">
+                  <div class="composer-top-bar">
+                    <div class="composer-context-group">
+                      <div class="mode-switch" role="group" aria-label="Mode kerja agent">
+                        <button type="button" class="mode-btn" id="modePlanBtn" data-agent-mode="plan" aria-pressed="false" title="Mode Rencana (hanya baca dan susun rencana, tanpa ubah file atau jalankan perintah)">Plan</button>
+                        <button type="button" class="mode-btn active" id="modeActBtn" data-agent-mode="act" aria-pressed="true" title="Mode Eksekusi (izinkan edit file dan jalankan perintah dengan konfirmasi)">Act</button>
+                      </div>
+
+                      <button type="button" class="tool-btn tool-btn-compact" id="composerFolderBtn" title="Atur folder kerja untuk agent file">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                          <path d="M3 6h6l2 2h10v11H3V6z" />
+                        </svg>
+                        <span id="composerFolderLabel" class="mono">Folder</span>
+                      </button>
+
+                      <button type="button" class="tool-btn tool-btn-compact" id="mentionFileBtn" title="Sisipkan path file proyek ke prompt">
+                        <span class="mono">@</span>
+                        <span>File</span>
+                      </button>
+                    </div>
+
+                    <button type="button" class="tool-btn tool-btn-compact toggle-btn toggle-warn" id="toggleAutoApplyBtn" aria-pressed="false" title="Terapkan edit, tulis, dan pindah file langsung ke folder kerja tanpa konfirmasi (hapus file dan perintah terminal tetap butuh persetujuan)">
+                      <span>Auto-tulis</span>
+                    </button>
+                  </div>
+
+                  <div class="attachment-strip" id="attachmentStrip" hidden></div>
+                  <label for="chatInput" class="sr-only">Tulis tugas atau perintah ke Nori AI</label>
+                  <textarea
+                    id="chatInput"
+                    class="composer-textarea"
+                    rows="2"
+                    placeholder="Tulis tugas agent, rujuk file dengan @, atau minta analisis sistem..."
+                  ></textarea>
+
+                  <div class="composer-bar">
+                    <div class="composer-tools">
+                      <input type="file" id="attachFileInput" hidden multiple accept="image/*,.txt,.md,.js,.ts,.py,.rs,.json,.html,.css,.sql,.csv,.yaml,.yml,.toml,.log" />
+                      <button type="button" class="tool-btn tool-btn-quiet" id="attachBtn" aria-label="Lampirkan file atau gambar" title="Lampirkan file teks atau gambar">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                          <path d="M21 11.5l-8.8 8.8a5 5 0 0 1-7.1-7.1l9.2-9.2a3.3 3.3 0 0 1 4.7 4.7l-9.2 9.2a1.7 1.7 0 0 1-2.4-2.4l8.1-8.1" />
+                        </svg>
+                        <span class="tool-btn-text">Lampiran</span>
+                      </button>
+
+                      <button type="button" class="tool-btn tool-btn-quiet toggle-btn" id="toggleWebBtn" aria-pressed="false" title="Aktifkan pencarian web DuckDuckGo">
+                        <span>Web</span>
+                      </button>
+
+                      <button type="button" class="tool-btn tool-btn-quiet toggle-btn active" id="toggleThinkBtn" aria-pressed="true" title="Aktifkan proses berpikir bertahap">
+                        <span>Mikir</span>
+                      </button>
+
+                      <button type="button" class="tool-btn tool-btn-quiet toggle-btn" id="toggleConciseBtn" aria-pressed="false" title="Jawab singkat langsung ke inti">
+                        <span>Ringkas</span>
+                      </button>
+                    </div>
+
+                    <div class="composer-send-group">
+                      <button type="button" class="btn btn-danger btn-sm" id="stopStreamBtn" hidden>
+                        Hentikan
+                      </button>
+                      <button type="button" class="btn btn-primary send-btn" id="sendBtn" aria-label="Kirim tugas" title="Kirim tugas (Enter)">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                          <path d="M12 19V5M6 11l6-6 6 6" />
+                        </svg>
+                        <span id="sendBtnLabel">Jalankan</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div
+              class="inspector-resize-handle"
+              id="inspectorResizeHandle"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Ubah lebar panel Inspector"
+              tabindex="0"
+            ></div>
+
+            <aside class="inspector-pane" id="inspectorPane" aria-label="Inspector ruang kerja">
+              <div class="inspector-header">
+                <div class="inspector-tabs" id="inspectorTabs" role="tablist" aria-label="Tab Inspector">
+                  <button type="button" class="inspector-tab active" role="tab" aria-selected="true" aria-controls="inspectorTabFiles" id="tabBtnFiles" data-inspector-tab="files">
+                    <span>Files</span>
+                  </button>
+                  <button type="button" class="inspector-tab" role="tab" aria-selected="false" aria-controls="inspectorTabChanges" id="tabBtnChanges" data-inspector-tab="changes">
+                    <span>Changes</span>
+                    <span class="tab-count mono" id="inspectorChangesCount" hidden>0</span>
+                  </button>
+                  <button type="button" class="inspector-tab" role="tab" aria-selected="false" aria-controls="inspectorTabTerminal" id="tabBtnTerminal" data-inspector-tab="terminal">
+                    <span>Terminal</span>
+                    <span class="tab-count mono" id="inspectorTerminalCount" hidden>0</span>
+                  </button>
+                </div>
+                <div class="inspector-head-actions">
+                  <button type="button" class="icon-btn icon-btn-sm" id="expandInspectorBtn" aria-pressed="false" aria-label="Perluas lebar Inspector" title="Perluas panel Inspector">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                      <path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6" />
+                    </svg>
+                  </button>
+                  <button type="button" class="icon-btn icon-btn-sm" id="closeInspectorBtn" aria-label="Tutup panel Inspector" title="Tutup Inspector">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                      <path d="M6 6l12 12M18 6L6 18" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Inspector Tab 1: Files & Line-Numbered Editor -->
+              <div class="inspector-panel active" id="inspectorTabFiles" role="tabpanel" aria-labelledby="tabBtnFiles">
+                <div class="inspector-toolbar">
+                  <span class="workspace-path-inline mono" id="filesWorkspacePath">Belum ada folder dipilih</span>
+                  <div class="pane-head-actions">
+                    <button type="button" class="btn btn-outline btn-xs" id="pickWorkspaceFilesBtn">Folder</button>
+                    <button type="button" class="btn btn-ghost btn-xs" id="refreshTreeBtn">Segarkan</button>
+                  </div>
+                </div>
+                <div class="inspector-filter-wrap">
+                  <label for="filesFilterInput" class="sr-only">Filter daftar file</label>
+                  <input type="search" id="filesFilterInput" class="input input-sm mono" placeholder="Filter file proyek..." autocomplete="off" />
+                </div>
+                <div class="inspector-files-split" id="inspectorFilesSplit">
+                  <div class="files-tree-list" id="filesTreeList"></div>
+                  <div class="inspector-editor-drawer" id="inspectorEditorDrawer" hidden>
+                    <div class="editor-subhead">
+                      <div class="editor-title-wrap">
+                        <div class="editor-path-row">
+                          <strong class="mono editor-path" id="canvasFileName">Pratinjau File</strong>
+                          <span class="dirty-tag" id="canvasDirtyTag" hidden>Diubah</span>
+                        </div>
+                        <span class="mono muted-text editor-meta" id="canvasFileMeta"></span>
+                      </div>
+                      <div class="pane-head-actions">
+                        <button type="button" class="btn btn-primary btn-xs" id="saveCanvasBtn" disabled title="Simpan perubahan (Ctrl+S)">Simpan</button>
+                        <button type="button" class="icon-btn icon-btn-sm" id="closeCanvasFileBtn" aria-label="Tutup editor file" title="Tutup file">
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                            <path d="M6 6l12 12M18 6L6 18" />
+                          </svg>
+                        </button>
+                      </div>
+                    </div>
+                    <div class="canvas-body" id="canvasBody"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Inspector Tab 2: Changes (Diff & Rollback Queue) -->
+              <div class="inspector-panel" id="inspectorTabChanges" role="tabpanel" aria-labelledby="tabBtnChanges" hidden>
+                <div class="inspector-toolbar">
+                  <div class="filter-chip-group" id="changesFilterGroup" role="group" aria-label="Filter status perubahan">
+                    <button type="button" class="filter-chip active" data-changes-filter="all" aria-pressed="true">Semua</button>
+                    <button type="button" class="filter-chip" data-changes-filter="pending" aria-pressed="false">Menunggu</button>
+                    <button type="button" class="filter-chip" data-changes-filter="applied" aria-pressed="false">Diterapkan</button>
+                  </div>
+                </div>
+                <div class="inspector-scroll-body" id="canvasProposals"></div>
+              </div>
+
+              <!-- Inspector Tab 3: Terminal -->
+              <div class="inspector-panel" id="inspectorTabTerminal" role="tabpanel" aria-labelledby="tabBtnTerminal" hidden>
+                <div class="inspector-toolbar">
+                  <span class="muted-text" style="font-size: 12px;">Konsol perintah shell pada sesi aktif</span>
+                </div>
+                <div class="inspector-scroll-body" id="inspectorTerminalList"></div>
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        <!-- VIEW 2: RUNTIME & GPU -->
+        <section class="view-pane" id="view-runtime" aria-label="Manajemen Runtime dan GPU" hidden>
+          <div class="panel-scroll">
+            <div class="panel-container">
+              <div class="section-header-row">
+                <div>
+                  <h2>Runtime &amp; GPU</h2>
+                  <p class="muted-text">Jalankan file GGUF lokal dengan llama-server atau sambungkan ke endpoint OpenAI-compatible (Ollama, LM Studio, atau Cloud).</p>
+                </div>
+                <div class="runtime-action-row">
+                  <button type="button" class="btn btn-outline" id="applyGtx1650PresetBtn">Preset GPU 4 GB</button>
+                  <button type="button" class="btn btn-danger" id="stopServerBtn" disabled>Hentikan Server</button>
+                  <button type="button" class="btn btn-primary" id="startServerBtn">Nyalakan llama-server</button>
+                </div>
+              </div>
+
+              <div class="runtime-status-strip" id="runtimeStatusStrip">
+                <div class="status-cell">
+                  <span class="status-cell-label">Status Engine</span>
+                  <strong id="rtStatusText">Berhenti</strong>
+                </div>
+                <div class="status-cell">
+                  <span class="status-cell-label">Model Aktif</span>
+                  <strong id="rtModelText" class="mono">Belum dipilih</strong>
+                </div>
+                <div class="status-cell">
+                  <span class="status-cell-label">GPU / VRAM</span>
+                  <strong id="rtGpuText" class="mono">Memeriksa...</strong>
+                </div>
+                <div class="status-cell">
+                  <span class="status-cell-label">RAM Sistem</span>
+                  <strong id="rtRamText" class="mono">Memeriksa...</strong>
+                </div>
+              </div>
+
+              <div class="runtime-grid">
+                <div class="panel-card">
+                  <h3>Konfigurasi Mesin</h3>
+                  <div class="form-grid">
+                    <div class="field field-full">
+                      <label for="rtProviderSelect">Mode Backend</label>
+                      <select id="rtProviderSelect" class="input">
+                        <option value="llama-server">llama-server Lokal (GGUF terkelola otomatis)</option>
+                        <option value="external">API Eksternal (Ollama / LM Studio / OpenAI-compatible)</option>
+                      </select>
+                    </div>
+
+                    <div id="llamaFieldsGroup" class="field-group-contents">
+                      <div class="field field-full">
+                        <label for="rtModelSelect">Model GGUF Utama</label>
+                        <select id="rtModelSelect" class="input"></select>
+                      </div>
+                      <div class="field field-full">
+                        <label for="rtMmprojSelect">Vision Projector (mmproj, opsional untuk gambar)</label>
+                        <select id="rtMmprojSelect" class="input"></select>
+                      </div>
+                      <div class="field">
+                        <label for="rtCtxSize">Context Length (token)</label>
+                        <select id="rtCtxSize" class="input">
+                          <option value="4096">4096 (paling hemat VRAM)</option>
+                          <option value="8192">8192 (rekomendasi GPU 4 GB)</option>
+                          <option value="16384">16384 (konteks panjang)</option>
+                          <option value="32768">32768 (butuh VRAM besar)</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <label for="rtGpuLayers">GPU Layers (-ngl)</label>
+                        <input type="number" id="rtGpuLayers" class="input mono" min="0" max="999" value="99" />
+                      </div>
+                      <div class="field">
+                        <label for="rtCacheType">KV Cache Quantization</label>
+                        <select id="rtCacheType" class="input">
+                          <option value="q8_0">q8_0 (hemat VRAM, akurat)</option>
+                          <option value="q4_0">q4_0 (ekstra hemat VRAM)</option>
+                          <option value="f16">f16 (tanpa kompresi)</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <label for="rtFlashAttn">Flash Attention</label>
+                        <select id="rtFlashAttn" class="input">
+                          <option value="on">Aktif (on)</option>
+                          <option value="auto">Otomatis (auto)</option>
+                          <option value="off">Nonaktif (off)</option>
+                        </select>
+                      </div>
+                      <div class="field field-full checkbox-field">
+                        <label class="checkbox-label">
+                          <input type="checkbox" id="rtMmprojOffload" />
+                          <span>Muat proyektor gambar (mmproj) ke VRAM GPU (biarkan tidak dicentang untuk GPU 4 GB agar tetap jalan di RAM)</span>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div id="externalFieldsGroup" class="field-group-contents" hidden>
+                      <div class="field field-full">
+                        <label for="extBaseUrl">Base URL OpenAI-Compatible</label>
+                        <input type="url" id="extBaseUrl" class="input mono" placeholder="http://127.0.0.1:11434/v1" />
+                      </div>
+                      <div class="field">
+                        <label for="extModel">Nama Model</label>
+                        <input type="text" id="extModel" class="input mono" placeholder="qwen3.5:4b" />
+                      </div>
+                      <div class="field">
+                        <label for="extApiKey">API Key (opsional untuk lokal)</label>
+                        <input type="password" id="extApiKey" class="input mono" placeholder="Kosongkan jika Ollama lokal" />
+                      </div>
+                      <div class="field field-full">
+                        <button type="button" class="btn btn-outline btn-sm" id="testExternalBtn">Uji Koneksi API</button>
+                        <span id="extTestResult" class="muted-text"></span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="card-actions">
+                    <button type="button" class="btn btn-outline" id="saveRuntimeConfigBtn">Simpan Konfigurasi</button>
+                  </div>
+                </div>
+
+                <div class="panel-card">
+                  <div class="card-head-row">
+                    <h3>Model Lokal di <span class="mono" id="modelsDirLabel">models/</span></h3>
+                    <button type="button" class="btn btn-ghost btn-sm" id="refreshModelsBtn">Segarkan</button>
+                  </div>
+                  <div id="localModelsList" class="model-list"></div>
+                </div>
+              </div>
+
+              <div class="panel-card">
+                <h3>Unduh Model GGUF dari Hugging Face</h3>
+                <p class="muted-text">File diunduh langsung ke folder <span class="mono">models/</span>. Untuk GPU 4 GB VRAM, disarankan pilih <strong>Q4_K_M (2,59 GB)</strong> atau <strong>IQ4_XS (2,42 GB)</strong>.</p>
+                <div id="activeDownloadsList" class="download-list"></div>
+                <div id="catalogModelsList" class="catalog-list"></div>
+
+                <form id="customDownloadForm" class="custom-dl-form">
+                  <div class="field field-grow">
+                    <label for="customHfUrl">Atau tempel tautan langsung file .gguf dari Hugging Face</label>
+                    <input
+                      type="url"
+                      id="customHfUrl"
+                      class="input mono"
+                      placeholder="https://huggingface.co/user/repo/resolve/main/model.Q4_K_M.gguf"
+                      required
+                    />
+                  </div>
+                  <button type="submit" class="btn btn-outline">Unduh GGUF</button>
+                </form>
+              </div>
+
+              <div class="panel-card">
+                <div class="card-head-row">
+                  <h3>Log llama-server</h3>
+                  <button type="button" class="btn btn-ghost btn-sm" id="copyLogsBtn">Salin Log</button>
+                </div>
+                <pre class="log-box mono" id="runtimeLogsBox">Belum ada log. Nyalakan llama-server untuk melihat keluaran proses.</pre>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: SETTINGS -->
+        <section class="view-pane" id="view-settings" aria-label="Pengaturan Nori AI" hidden>
+          <div class="panel-scroll">
+            <div class="panel-container narrow">
+              <h2>Pengaturan</h2>
+              <p class="muted-text">Atur perilaku asisten, parameter generasi, dan folder kerja bawaan.</p>
+
+              <form id="settingsForm" class="panel-card form-stack">
+                <div class="field">
+                  <label for="setDefaultWorkspace">Folder Kerja Bawaan untuk Sesi Baru</label>
+                  <div class="input-row">
+                    <input type="text" id="setDefaultWorkspace" class="input mono" placeholder="Contoh: D:\ProyekSaya" />
+                    <button type="button" class="btn btn-outline" id="pickDefaultWorkspaceBtn">Pilih</button>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label for="setSystemPrompt">Instruksi Sistem Tambahan (opsional)</label>
+                  <textarea
+                    id="setSystemPrompt"
+                    class="input"
+                    rows="4"
+                    placeholder="Contoh: Jelaskan perubahan kode secara ringkas dan sertakan contoh perintah uji."
+                  ></textarea>
+                </div>
+
+                <div class="form-two-col">
+                  <div class="field">
+                    <label for="setTemperature">Temperature (0.0 sampai 2.0)</label>
+                    <input type="number" id="setTemperature" class="input mono" min="0" max="2" step="0.05" value="0.6" />
+                  </div>
+                  <div class="field">
+                    <label for="setMaxTokens">Batas Token Balasan (max_tokens)</label>
+                    <input type="number" id="setMaxTokens" class="input mono" min="128" max="16384" step="128" value="2048" />
+                  </div>
+                </div>
+
+                <div class="card-actions">
+                  <button type="submit" class="btn btn-primary">Simpan Pengaturan</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- 4. STUDIO TELEMETRY STATUS BAR (28PX) -->
+    <footer class="studio-statusbar" id="studioStatusBar" aria-label="Status mesin dan telemetri">
+      <div class="statusbar-left">
+        <button type="button" class="status-item" id="composerModelBtn" title="Buka pengaturan model dan runtime">
+          <span class="state-dot" id="composerModelDot" data-state="stopped" aria-hidden="true"></span>
+          <span class="mono" id="composerModelLabel">Pilih model</span>
+        </button>
+        <span class="status-sep" aria-hidden="true"></span>
+        <span class="status-mode-pill mono" id="statusModePill" data-mode="act">MODE: ACT</span>
+      </div>
+
+      <div class="statusbar-right">
+        <div class="status-meter-group" id="vramBox" aria-live="polite">
+          <span class="status-label" id="vramLabel">VRAM</span>
+          <div class="meter-track status-meter" role="progressbar" aria-label="Pemakaian memori GPU" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="vramMeter">
+            <div class="meter-fill" id="vramFill" style="width: 0%"></div>
+          </div>
+          <span class="mono" id="vramValue">Memuat...</span>
+        </div>
+
+        <span class="status-sep" aria-hidden="true"></span>
+
+        <div class="status-meter-group" id="contextPill" title="Estimasi pemakaian konteks chat saat ini">
+          <span class="status-label">CTX</span>
+          <div class="context-bar">
+            <div class="context-bar-fill" id="contextBarFill" style="width: 0%"></div>
+          </div>
+          <span class="mono" id="contextPctLabel">0%</span>
+        </div>
+
+        <span class="status-sep" aria-hidden="true"></span>
+
+        <button type="button" class="status-item mono" id="statusPaletteBtn" title="Buka Command Palette">Ctrl+K</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- COMMAND PALETTE (CTRL+K) -->
+  <div class="modal-backdrop" id="commandPaletteModal" role="dialog" aria-modal="true" aria-labelledby="cmdPaletteTitle" hidden>
+    <div class="palette-card">
+      <h2 id="cmdPaletteTitle" class="sr-only">Command Palette</h2>
+      <div class="palette-input-row">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" />
+          <path d="M20 20l-3.5-3.5" />
+        </svg>
+        <label for="cmdPaletteInput" class="sr-only">Cari file, sesi, atau aksi</label>
+        <input
+          type="search"
+          id="cmdPaletteInput"
+          class="palette-input"
+          placeholder="Cari file proyek, sesi chat, atau aksi cepat..."
+          autocomplete="off"
+        />
+        <kbd class="kbd-chip mono">Esc</kbd>
+      </div>
+      <div class="palette-list" id="cmdPaletteList" role="listbox" aria-label="Hasil pencarian perintah"></div>
+      <div class="palette-foot mono">
+        <span>Panah atas/bawah: navigasi</span>
+        <span>Enter: pilih</span>
+        <span>Esc: tutup</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- MEMORY DIALOG -->
+  <div class="modal-backdrop" id="memoryModal" role="dialog" aria-modal="true" aria-labelledby="memoryModalTitle" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="memoryModalTitle">Memori Persisten</h2>
+        <button type="button" class="icon-btn" id="closeMemoryModalBtn" aria-label="Tutup dialog memori">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M6 6l12 12M18 6L6 18" />
+          </svg>
+        </button>
+      </div>
+      <p class="muted-text">Catatan di sini otomatis disertakan pada setiap percakapan baru agar Nori AI mengingat preferensi atau konteks proyek kamu.</p>
+      <form id="addMemoryForm" class="input-row">
+        <label for="newMemoryInput" class="sr-only">Tambah catatan memori</label>
+        <input type="text" id="newMemoryInput" class="input" placeholder="Contoh: Jawab ringkas dalam bahasa Indonesia." required />
+        <button type="submit" class="btn btn-primary">Tambah</button>
+      </form>
+      <div class="memory-list" id="memoryList"></div>
+    </div>
+  </div>
+
+  <!-- WORKSPACE FOLDER MODAL -->
+  <div class="modal-backdrop" id="workspaceModal" role="dialog" aria-modal="true" aria-labelledby="workspaceModalTitle" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="workspaceModalTitle">Folder Kerja Proyek</h2>
+        <button type="button" class="icon-btn" id="closeWorkspaceModalBtn" aria-label="Tutup dialog folder kerja">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M6 6l12 12M18 6L6 18" />
+          </svg>
+        </button>
+      </div>
+      <p class="muted-text">Akses baca, edit file, dan eksekusi perintah oleh Nori AI dikunci hanya di dalam folder ini.</p>
+      <form id="workspaceForm" class="form-stack">
+        <div class="field">
+          <label for="workspacePathInput">Lokasi Folder Lokal</label>
+          <div class="input-row">
+            <input type="text" id="workspacePathInput" class="input mono" placeholder="Contoh: C:\Nori AI" />
+            <button type="button" class="btn btn-outline" id="browseFolderBtn">Telusuri</button>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="clearWorkspaceBtn">Lepas Folder</button>
+          <button type="submit" class="btn btn-primary">Terapkan Folder</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

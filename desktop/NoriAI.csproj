@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>NoriAI</AssemblyName>
+    <RootNamespace>NoriAI</RootNamespace>
+    <Version>1.0.0</Version>
+    <Product>Nori AI</Product>
+    <Description>Asisten AI lokal berbasis llama-server (GGUF) dan workspace agent.</Description>
+    <ApplicationIcon>nori.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+    <Resource Include="nori-icon.png" />
+  </ItemGroup>
+</Project>

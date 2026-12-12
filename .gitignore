@@ -1,0 +1,29 @@
+# Local LLM binaries and GGUF weights
+bin/
+models/
+*.gguf
+*.gguf.part
+
+# Local SQLite database and runtime state
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Compiled desktop binaries and .NET build outputs
+NoriAI.exe
+desktop/bin/
+desktop/obj/
+desktop/publish/
+
+# Node and environment files
+node_modules/
+.env
+.env.*
+*.log
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
