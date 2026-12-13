@@ -7,7 +7,7 @@
     <UseWPF>true</UseWPF>
     <AssemblyName>NoriAI</AssemblyName>
     <RootNamespace>NoriAI</RootNamespace>
-    <Version>1.0.2</Version>
+    <Version>1.0.3</Version>
     <Product>Nori AI</Product>
     <Description>Asisten AI lokal berbasis llama-server (GGUF) dan workspace agent.</Description>
     <ApplicationIcon>nori.ico</ApplicationIcon>
