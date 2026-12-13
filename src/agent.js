@@ -108,16 +108,73 @@ export function estimateApiMessagesTokens(apiMessages) {
   return Math.ceil(chars / 3.8);
 }
 
-export function trimApiMessagesForContext(apiMessages, { ctxSize = 8192, maxTokens = 2048 } = {}) {
+export function sanitizeToolCallArgs(rawArgs) {
+  const text = typeof rawArgs === 'string' ? rawArgs.trim() : '';
+  if (!text) return { valid: true, args: {}, safeJson: '{}', hintPath: '' };
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return {
+        valid: true,
+        args: parsed,
+        safeJson: text,
+        hintPath: String(parsed.path || parsed.from || '')
+      };
+    }
+  } catch {}
+  const pathMatch = text.match(/"(?:path|from)"\s*:\s*"([^"\\\r\n]+)"/);
+  const hintPath = pathMatch ? pathMatch[1] : '';
+  const safePayload = { _invalid_json: true, truncatedChars: text.length };
+  if (hintPath) safePayload.path = hintPath;
+  return { valid: false, args: null, safeJson: JSON.stringify(safePayload), hintPath };
+}
+
+export function trimApiMessagesForContext(apiMessages, { ctxSize = 8192, maxTokens = 4096 } = {}) {
   const safeCtx = Math.max(2048, Number(ctxSize) || 8192);
-  const reserve = Math.min(Number(maxTokens) || 2048, Math.floor(safeCtx * 0.35));
+  const reserve = Math.min(Number(maxTokens) || 4096, Math.floor(safeCtx * 0.45));
   const budget = Math.max(1200, safeCtx - reserve - 256);
 
-  if (estimateApiMessagesTokens(apiMessages) <= budget) {
-    return { messages: apiMessages, trimmed: false };
+  // Clone messages and guarantee every assistant tool_call carries valid JSON for strict Jinja parsers (llama-server)
+  let sanitizedAny = false;
+  const msgs = apiMessages.map((m) => {
+    if (!Array.isArray(m.tool_calls)) return { ...m };
+    const cleanCalls = m.tool_calls.map((tc) => {
+      const check = sanitizeToolCallArgs(tc?.function?.arguments);
+      if (!check.valid) sanitizedAny = true;
+      return {
+        ...tc,
+        function: { ...(tc?.function || {}), arguments: check.safeJson }
+      };
+    });
+    return { ...m, tool_calls: cleanCalls };
+  });
+
+  if (estimateApiMessagesTokens(msgs) <= budget) {
+    return { messages: msgs, trimmed: sanitizedAny };
   }
 
-  const msgs = apiMessages.map((m) => ({ ...m }));
+  // Compact older oversized assistant tool_call payloads (e.g. previous large file writes) as valid JSON
+  const assistantToolIndices = [];
+  for (let i = 0; i < msgs.length; i++) {
+    if (msgs[i].role === 'assistant' && Array.isArray(msgs[i].tool_calls) && msgs[i].tool_calls.length > 0) {
+      assistantToolIndices.push(i);
+    }
+  }
+  const olderAssistantToolIndices = assistantToolIndices.slice(0, Math.max(0, assistantToolIndices.length - 1));
+  for (const idx of olderAssistantToolIndices) {
+    if (estimateApiMessagesTokens(msgs) <= budget) break;
+    msgs[idx].tool_calls = msgs[idx].tool_calls.map((tc) => {
+      const raw = String(tc.function?.arguments || '');
+      if (raw.length <= 900) return tc;
+      const check = sanitizeToolCallArgs(raw);
+      const compact = { _compacted: true, originalChars: raw.length };
+      if (check.hintPath) compact.path = check.hintPath;
+      return {
+        ...tc,
+        function: { ...tc.function, arguments: JSON.stringify(compact) }
+      };
+    });
+  }
 
   // Compact older tool outputs first while keeping the latest 2 tool messages intact
   const toolIndices = [];
@@ -196,12 +253,12 @@ function buildSystemPrompt({ settings, workspacePath, memories, conciseMode, ena
     );
     if (workspacePath) {
       lines.push(
-        `Folder kerja aktif: ${workspacePath}. Gunakan list_files, search_files, dan read_file (pakai start_line/end_line untuk file panjang) untuk menyusun rencana berbasis kode nyata.`
+        `Folder kerja aktif: ${workspacePath}. Gunakan list_files, search_files, dan read_file untuk menyusun rencana berbasis kode nyata. Saat memakai read_file pada file panjang, baca dalam blok besar 200-300 baris sekaligus (atau cari lokasi target dengan search_files dulu), hindari membaca sedikit demi sedikit 50 baris.`
       );
     }
   } else if (workspacePath) {
     lines.push(
-      `Folder kerja aktif: ${workspacePath}. Gunakan list_files, search_files, dan read_file (pakai start_line/end_line untuk file panjang) sebelum menyimpulkan atau mengubah kode. Gunakan edit_file untuk mengubah sebagian file yang sudah ada (salin target persis tanpa awalan nomor baris), propose_write_file untuk membuat file baru atau menulis ulang penuh, move_file untuk memindah/ganti nama file, delete_file untuk mengusulkan penghapusan file, dan run_command untuk menjalankan test/build/git (selalu menunggu persetujuan pengguna).`
+      `Folder kerja aktif: ${workspacePath}. Gunakan list_files, search_files, dan read_file sebelum menyimpulkan atau mengubah kode. Saat memakai read_file pada file panjang, baca dalam blok besar 200-300 baris sekaligus (atau cari lokasi target dengan search_files dulu), hindari membaca 50 baris per panggilan. Untuk file yang sudah ada atau panjang (>80 baris), UTAMAKAN edit_file bertahap per bagian kecil (maks ~60 baris per panggilan) daripada menulis ulang seluruh file sekaligus dengan propose_write_file agar argumen JSON tidak terpotong batas token. Gunakan propose_write_file untuk file baru atau file pendek (untuk file baru panjang, tulis kerangka dulu lalu lengkapi dengan edit_file), move_file untuk memindah/ganti nama file, delete_file untuk mengusulkan penghapusan file, dan run_command untuk menjalankan test/build/git (selalu menunggu persetujuan pengguna).`
     );
     if (autoApply) {
       lines.push(
@@ -256,11 +313,16 @@ async function streamCompletionOnce({
   const headers = { 'Content-Type': 'application/json' };
   if (target.apiKey) headers.Authorization = `Bearer ${target.apiKey}`;
 
+  const configuredMax = Math.max(256, Number(target.settings.maxTokens ?? 4096));
+  const promptEst = estimateApiMessagesTokens(apiMessages);
+  const ctxCap = Math.max(512, (Number(target.ctxSize) || 8192) - promptEst - 192);
+  const effectiveMaxTokens = Math.min(configuredMax, ctxCap);
+
   const body = {
     model: target.model,
     messages: apiMessages,
     temperature: Number(target.settings.temperature ?? 0.6),
-    max_tokens: Number(target.settings.maxTokens ?? 2048),
+    max_tokens: effectiveMaxTokens,
     stream: true,
     stream_options: { include_usage: true }
   };
@@ -320,6 +382,10 @@ async function streamCompletionOnce({
         continue;
       }
 
+      if (parsed.error) {
+        const errMsg = parsed.error.message || JSON.stringify(parsed.error);
+        throw new Error(`Model API stream error: ${String(errMsg).slice(0, 260)}`);
+      }
       if (parsed.usage) usage = parsed.usage;
       if (parsed.timings) timings = parsed.timings;
 
@@ -397,6 +463,7 @@ async function streamCompletionOnce({
     thinking: fullThinking,
     toolCalls,
     finishReason,
+    effectiveMaxTokens,
     usage,
     tokensPerSec,
     elapsedMs: Date.now() - startMs
@@ -684,6 +751,7 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
     autoApply = false,
     agentMode = 'act',
     regenerate = false,
+    maxRounds = 24,
     sendEvent
   }) {
     const mode = agentMode === 'plan' ? 'plan' : 'act';
@@ -758,14 +826,27 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
       let totalContent = '';
       let lastMetrics = {};
 
-      const MAX_ROUNDS = 12;
+      const MAX_ROUNDS = Math.max(2, Number(maxRounds) || 24);
       for (let round = 0; round < MAX_ROUNDS; round++) {
-        // Disable tools on the final round so the model always produces a final answer
-        const roundTools = round === MAX_ROUNDS - 1 ? [] : tools;
-        const guarded = trimApiMessagesForContext(apiMessages, {
+        // Disable tools on the final round and notify the model so it wraps up cleanly without leaking raw <tool_call> tags
+        const isFinalRound = round === MAX_ROUNDS - 1;
+        const roundTools = isFinalRound ? [] : tools;
+        const roundInputMessages =
+          isFinalRound && round > 0 && tools.length > 0
+            ? [
+                ...apiMessages,
+                {
+                  role: 'system',
+                  content:
+                    'Batas maksimum langkah tool dalam satu giliran telah tercapai. JANGAN memanggil tool atau menulis tag <tool_call> lagi. Rangkum progres yang sudah selesai, sebutkan langkah tersisa secara singkat, dan beri tahu pengguna bahwa mereka dapat mengetik "lanjutkan" untuk meneruskan.'
+                }
+              ]
+            : apiMessages;
+        const guarded = trimApiMessagesForContext(roundInputMessages, {
           ctxSize: target.ctxSize,
           maxTokens: target.settings.maxTokens
         });
+        let finalRoundBuf = '';
         const result = await streamCompletionOnce({
           target,
           apiMessages: guarded.messages,
@@ -777,10 +858,31 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
             sendEvent('thinking', { delta });
           },
           onContentDelta(delta) {
+            if (isFinalRound && round > 0 && tools.length > 0) {
+              finalRoundBuf += delta;
+              return;
+            }
             totalContent += delta;
             sendEvent('content', { delta });
           }
         });
+
+        if (isFinalRound && round > 0 && tools.length > 0) {
+          let cleanedFinal = finalRoundBuf
+            .replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '')
+            .trim();
+          if (!cleanedFinal) {
+            cleanedFinal =
+              'Batas langkah tool dalam satu giliran tercapai. Ketik "lanjutkan" agar saya meneruskan langkah berikutnya.';
+          } else if (cleanedFinal !== finalRoundBuf.trim()) {
+            cleanedFinal +=
+              '\n\nBatas langkah tool dalam satu giliran tercapai. Ketik "lanjutkan" agar saya meneruskan langkah berikutnya.';
+          }
+          const sep = totalContent && !totalContent.endsWith('\n') ? '\n\n' : '';
+          const emitted = `${sep}${cleanedFinal}`;
+          totalContent += emitted;
+          sendEvent('content', { delta: emitted });
+        }
 
         lastMetrics = {
           tokensPerSec: result.tokensPerSec,
@@ -794,26 +896,35 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
           break;
         }
 
+        const sanitizedToolCalls = result.toolCalls.map((tc) => {
+          const argCheck = sanitizeToolCallArgs(tc.function.arguments);
+          return {
+            tc,
+            argCheck,
+            safeTc: {
+              ...tc,
+              function: { ...tc.function, arguments: argCheck.safeJson }
+            }
+          };
+        });
+
         apiMessages.push({
           role: 'assistant',
           content: result.content || null,
-          tool_calls: result.toolCalls
+          tool_calls: sanitizedToolCalls.map((item) => item.safeTc)
         });
 
-        for (const tc of result.toolCalls) {
+        for (const { tc, argCheck } of sanitizedToolCalls) {
           const eventId = tc.id || `tool_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
-          let previewArg = '';
-          try {
-            const parsedArgs = JSON.parse(tc.function.arguments || '{}');
-            previewArg =
-              parsedArgs.command ||
-              parsedArgs.query ||
-              parsedArgs.path ||
-              parsedArgs.from ||
-              parsedArgs.subdir ||
-              parsedArgs.scope ||
-              '';
-          } catch {}
+          const previewArg = argCheck.valid
+            ? argCheck.args.command ||
+              argCheck.args.query ||
+              argCheck.args.path ||
+              argCheck.args.from ||
+              argCheck.args.subdir ||
+              argCheck.args.scope ||
+              ''
+            : argCheck.hintPath;
 
           const toolEvent = {
             id: eventId,
@@ -824,6 +935,28 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
           };
           collectedToolEvents.push(toolEvent);
           sendEvent('tool_start', toolEvent);
+
+          if (!argCheck.valid) {
+            const wasTruncated = result.finishReason === 'length';
+            const recoveryMsg = wasTruncated
+              ? `Argumen JSON untuk ${tc.function.name} terpotong karena mencapai batas output (${result.effectiveMaxTokens} token). JANGAN menulis ulang seluruh file dalam satu panggilan tool. Pecah perubahan menjadi beberapa panggilan edit_file kecil (maks ~60 baris per panggilan), atau buat kerangka file dulu lalu lengkapi bertahap dengan edit_file.`
+              : `Argumen JSON tidak valid atau terpotong untuk tool ${tc.function.name} (${String(tc.function.arguments || '').length} karakter). Kirim ulang dengan JSON valid dan pecah perubahan besar menjadi beberapa edit_file kecil.`;
+            toolEvent.status = 'error';
+            toolEvent.detail = wasTruncated
+              ? 'Argumen terpotong batas token; meminta model memecah perubahan...'
+              : 'Argumen JSON tidak lengkap; meminta model mengulang lebih ringkas...';
+            sendEvent('tool_done', toolEvent);
+            apiMessages.push({
+              role: 'tool',
+              tool_call_id: tc.id,
+              content: JSON.stringify({
+                error: recoveryMsg,
+                truncated: wasTruncated,
+                path: argCheck.hintPath || undefined
+              })
+            });
+            continue;
+          }
 
           try {
             const execRes = await executeToolCall({

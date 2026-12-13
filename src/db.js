@@ -19,7 +19,7 @@ export const DEFAULT_SETTINGS = {
   cacheTypeK: 'q8_0',
   cacheTypeV: 'q8_0',
   temperature: 0.6,
-  maxTokens: 2048,
+  maxTokens: 4096,
   defaultWorkspace: '',
   systemPrompt: '',
   theme: 'dark'

@@ -21,6 +21,7 @@ import {
   createThinkTagParser,
   estimateContextUsage,
   estimateApiMessagesTokens,
+  sanitizeToolCallArgs,
   trimApiMessagesForContext,
   deriveChatTitle,
   createAgentService
@@ -797,6 +798,220 @@ test('bulk proposal resolve-all API approves edits chronologically, skips delete
     assert.equal(bulkReject.proposals.filter((p) => p.status === 'pending').length, 0);
   } finally {
     await app.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('truncated tool_call JSON is sanitized before next LLM round so strict llama-server never returns HTTP 500', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nori-trunc-'));
+  const file = path.join(tmp, 'app.js');
+  fs.writeFileSync(file, 'export const a = 1;\n', 'utf8');
+
+  let turnCall = 0;
+  let observedRecoveryMsg = '';
+  const mockLlm = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      // Emulate llama-server --jinja strict JSON.parse on every historical assistant tool_call
+      for (const m of payload.messages || []) {
+        for (const tc of m.tool_calls || []) {
+          try {
+            JSON.parse(tc.function.arguments);
+          } catch (e) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { code: 500, message: `Failed to parse tool call arguments as JSON: ${e.message}` } }));
+            return;
+          }
+        }
+      }
+
+      turnCall++;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const sendChunk = (delta, finishReason = null) => {
+        res.write(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: finishReason }] })}\n\n`);
+      };
+      if (turnCall === 1) {
+        // Simulated max_tokens truncation mid-string (exact failure mode from llama-server)
+        sendChunk({
+          tool_calls: [
+            {
+              index: 0,
+              id: 'call_trunc',
+              function: {
+                name: 'propose_write_file',
+                arguments: '{"path":"app.js","content":"import { DarkFrameGenerato'
+              }
+            }
+          ]
+        }, 'length');
+      } else if (turnCall === 2) {
+        const toolMsg = payload.messages.find((m) => m.role === 'tool' && m.tool_call_id === 'call_trunc');
+        observedRecoveryMsg = toolMsg ? JSON.parse(toolMsg.content).error : '';
+        sendChunk({
+          tool_calls: [
+            {
+              index: 0,
+              id: 'call_ok',
+              function: {
+                name: 'edit_file',
+                arguments: JSON.stringify({ path: 'app.js', target: 'export const a = 1;', replacement: 'export const a = 2;' })
+              }
+            }
+          ]
+        }, 'tool_calls');
+      } else {
+        sendChunk({ content: 'Perubahan berhasil dipecah ke edit_file.' }, 'stop');
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+
+  await new Promise((resolve) => mockLlm.listen(0, '127.0.0.1', resolve));
+  const { port } = mockLlm.address();
+
+  const db = createDb(':memory:');
+  try {
+    const chat = db.createChat({ title: 'Truncate Recovery', workspacePath: tmp });
+    const proposals = createProposalStore({ db });
+    const runtime = {
+      getActiveInferenceTarget: () => ({
+        provider: 'llama-server',
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: '',
+        model: 'mock-qwen',
+        ctxSize: 8192,
+        hasVision: false,
+        settings: db.getSettings()
+      })
+    };
+    const agent = createAgentService({ db, runtime, proposals });
+    const errors = [];
+
+    await agent.runChatTurn({
+      chatId: chat.id,
+      userText: 'Tulis ulang app.js',
+      autoApply: true,
+      sendEvent: (ev, data) => {
+        if (ev === 'error') errors.push(data.message);
+      }
+    });
+
+    assert.equal(errors.length, 0);
+    assert.equal(turnCall, 3);
+    assert.match(observedRecoveryMsg, /terpotong/i);
+    assert.match(observedRecoveryMsg, /edit_file/);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'export const a = 2;\n');
+
+    // Also verify sanitizeToolCallArgs + trimApiMessagesForContext compaction keep valid JSON
+    const badCheck = sanitizeToolCallArgs('{"path":"foo.ts","content":"unterminated');
+    assert.equal(badCheck.valid, false);
+    assert.equal(badCheck.hintPath, 'foo.ts');
+    assert.equal(JSON.parse(badCheck.safeJson)._invalid_json, true);
+
+    const hugeArgs = JSON.stringify({ path: 'big.ts', content: 'x'.repeat(12000) });
+    const trimmedRes = trimApiMessagesForContext(
+      [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'edit' },
+        { role: 'assistant', content: null, tool_calls: [{ id: '1', type: 'function', function: { name: 'propose_write_file', arguments: hugeArgs } }] },
+        { role: 'tool', tool_call_id: '1', content: '{"status":"applied"}' },
+        { role: 'assistant', content: null, tool_calls: [{ id: '2', type: 'function', function: { name: 'read_file', arguments: '{"path":"big.ts"}' } }] },
+        { role: 'tool', tool_call_id: '2', content: 'ok' }
+      ],
+      { ctxSize: 4096, maxTokens: 1024 }
+    );
+    assert.equal(trimmedRes.trimmed, true);
+    const compactedTc = JSON.parse(trimmedRes.messages[2].tool_calls[0].function.arguments);
+    assert.equal(compactedTc._compacted, true);
+    assert.equal(compactedTc.path, 'big.ts');
+  } finally {
+    db.close();
+    await new Promise((resolve) => mockLlm.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('final round injects wrap-up notice and strips leaked raw <tool_call> tags', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nori-final-round-'));
+  fs.writeFileSync(path.join(tmp, 'a.txt'), 'baris 1\nbaris 2\n', 'utf8');
+
+  let turnCall = 0;
+  let sawWrapUpNotice = false;
+  let finalRoundToolsCount = -1;
+  const mockLlm = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      turnCall++;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const sendChunk = (delta, finishReason = null) => {
+        res.write(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: finishReason }] })}\n\n`);
+      };
+      if (turnCall === 1) {
+        sendChunk({
+          tool_calls: [
+            { index: 0, id: 'c1', function: { name: 'read_file', arguments: JSON.stringify({ path: 'a.txt' }) } }
+          ]
+        }, 'tool_calls');
+      } else {
+        finalRoundToolsCount = (payload.tools || []).length;
+        sawWrapUpNotice = payload.messages.some(
+          (m) => m.role === 'system' && String(m.content || '').includes('Batas maksimum langkah tool')
+        );
+        sendChunk({
+          content: 'Mari kita baca file lain:\n\n<tool_call>\n<function=read_file>\n<parameter=path>b.txt</parameter>\n</function>\n</tool_call>'
+        }, 'stop');
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+
+  await new Promise((resolve) => mockLlm.listen(0, '127.0.0.1', resolve));
+  const { port } = mockLlm.address();
+
+  const db = createDb(':memory:');
+  try {
+    const chat = db.createChat({ title: 'Final Round Test', workspacePath: tmp });
+    const proposals = createProposalStore({ db });
+    const runtime = {
+      getActiveInferenceTarget: () => ({
+        provider: 'llama-server',
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: '',
+        model: 'mock-qwen',
+        ctxSize: 8192,
+        hasVision: false,
+        settings: db.getSettings()
+      })
+    };
+    const agent = createAgentService({ db, runtime, proposals });
+    let streamedContent = '';
+
+    await agent.runChatTurn({
+      chatId: chat.id,
+      userText: 'Baca a.txt lalu b.txt',
+      maxRounds: 2,
+      sendEvent: (ev, data) => {
+        if (ev === 'content') streamedContent += data.delta || '';
+      }
+    });
+
+    assert.equal(finalRoundToolsCount, 0);
+    assert.equal(sawWrapUpNotice, true);
+    assert.equal(streamedContent.includes('<tool_call>'), false);
+    assert.match(streamedContent, /lanjutkan/i);
+
+    const saved = db.getMessages(chat.id).at(-1);
+    assert.equal(saved.content.includes('<tool_call>'), false);
+    assert.match(saved.content, /lanjutkan/i);
+  } finally {
+    db.close();
+    await new Promise((resolve) => mockLlm.close(() => resolve()));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

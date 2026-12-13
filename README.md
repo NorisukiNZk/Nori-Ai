@@ -12,7 +12,7 @@
     <img src="https://img.shields.io/badge/Storage-SQLite%20WAL%20Built--in-1E2024?style=flat-square&logo=sqlite&logoColor=DFDFE3" alt="SQLite Built-in" />
     <img src="https://img.shields.io/badge/Runtime-llama.cpp%20GGUF%20%7C%20OpenAI%20API-285948?style=flat-square" alt="llama.cpp GGUF and OpenAI API" />
     <img src="https://img.shields.io/badge/Desktop-WPF%20WebView2%20.NET%209-1E2024?style=flat-square&logo=dotnet&logoColor=DFDFE3" alt="WPF WebView2 .NET 9" />
-    <img src="https://img.shields.io/badge/Tests-17%20Passing-285948?style=flat-square" alt="17 Tests Passing" />
+    <img src="https://img.shields.io/badge/Tests-19%20Passing-285948?style=flat-square" alt="19 Tests Passing" />
   </p>
 
   <p>
@@ -61,7 +61,7 @@ flowchart LR
 
   subgraph Server["Node.js 24 Local Server (Zero npm deps)"]
     HTTP["HTTP & SSE Router\n(src/server.js)"]
-    Agent["Agent Loop 12 Ronde\nPlan / Act + Context Guard\n(src/agent.js)"]
+    Agent["Agent Loop 24 Ronde\nPlan / Act + Context Guard\n(src/agent.js)"]
     Tools["Sandboxed Workspace Tools\nDiff, Undo & Command Gate\n(src/tools.js)"]
     DB["SQLite WAL Store\nchats, messages, proposals, memories\n(src/db.js)"]
     Runtime["Runtime & Model Manager\nGPU nvidia-smi + HF Downloader\n(src/runtime.js)"]
@@ -100,7 +100,7 @@ flowchart LR
 - **Tema Matte Charcoal & Micro-Interactions:** Mode Gelap Matte Charcoal dan Mode Terang Warm Alabaster, dilengkapi pointer spotlight, sliding indicator pills, orbiting border beam saat streaming aktif, serta seluruh animasi dibungkus `@media (prefers-reduced-motion: no-preference)`.
 
 ### 2. Loop Agent Multi-Ronde & Penjaga Konteks
-- Mendukung hingga **12 ronde pemanggilan tool berantai** dalam satu giliran percakapan (alat otomatis dinonaktifkan pada ronde terakhir agar model selalu menutup dengan jawaban ringkas).
+- Mendukung hingga **24 ronde pemanggilan tool berantai** dalam satu giliran percakapan (ronde terakhir menonaktifkan tool dengan instruksi rangkuman eksplisit dan pembersihan tag `<tool_call>` agar tidak bocor sebagai teks mentah).
 - **Pemangkasan Konteks Otomatis (`trimApiMessagesForContext`):** Secara dinamis meringkas output tool lama dan batas karakter `read_file` sesuai `ctxSize` agar percakapan panjang tetap berjalan tanpa melampaui kapasitas konteks model lokal.
 - **Parser `<think>` Streaming:** Memisahkan blok penalaran `<think>...</think>` maupun `reasoning_content` ke panel lipat terpisah tanpa terputus di batas chunk SSE.
 
@@ -234,7 +234,7 @@ npm run build:exe
 Nori-Ai/
 ├── src/
 │   ├── server.js          # Server HTTP lokal, static file server, REST & SSE router
-│   ├── agent.js           # Loop agent 12 ronde, think-tag parser, context guard, compact chat
+│   ├── agent.js           # Loop agent 24 ronde, think-tag parser, context guard, compact chat
 │   ├── tools.js           # 10 tool agent sandboxed, diff engine, proposal store, command gate
 │   ├── db.js              # Skema & CRUD SQLite WAL (chats, messages, proposals, memories, settings)
 │   └── runtime.js         # Manajemen llama-server, deteksi GPU nvidia-smi, pengunduh GGUF HF
@@ -249,7 +249,7 @@ Nori-Ai/
 │   ├── ChildProcessJob.cs # Pembersihan otomatis proses anak via Windows Job Object
 │   └── App.xaml*          # Entrypoint aplikasi WPF
 ├── test/
-│   └── core.test.js       # 17 pengujian unit & integrasi HTTP E2E (node:test)
+│   └── core.test.js       # 19 pengujian unit & integrasi HTTP E2E (node:test)
 ├── DESIGN.md              # Dokumentasi sistem desain, rasio kontras WCAG AA, dan dial gerak
 └── package.json           # Skrip start, dev, test, build:exe (nol dependensi npm)
 ```

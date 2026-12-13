@@ -1891,7 +1891,7 @@ function populateSettingsForm() {
   $('#setDefaultWorkspace').value = s.defaultWorkspace || '';
   $('#setSystemPrompt').value = s.systemPrompt || '';
   $('#setTemperature').value = String(s.temperature ?? 0.6);
-  $('#setMaxTokens').value = String(s.maxTokens ?? 2048);
+  $('#setMaxTokens').value = String(s.maxTokens ?? 4096);
 }
 
 // --- Modals (Memory & Workspace) ---
@@ -2843,7 +2843,7 @@ function bindEvents() {
           defaultWorkspace: $('#setDefaultWorkspace').value.trim(),
           systemPrompt: $('#setSystemPrompt').value,
           temperature: Number($('#setTemperature').value) || 0.6,
-          maxTokens: Number($('#setMaxTokens').value) || 2048
+          maxTokens: Number($('#setMaxTokens').value) || 4096
         })
       });
       showToast('Pengaturan disimpan.', 'ok');

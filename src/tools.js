@@ -1228,7 +1228,7 @@ export function getOpenAiToolDefinitions({ hasWorkspace, enableWeb, agentMode = 
         type: 'function',
         function: {
           name: 'read_file',
-          description: 'Membaca isi file teks di dalam folder kerja proyek.',
+          description: 'Membaca isi file teks di dalam folder kerja proyek. Untuk file panjang, baca dalam blok besar 200-300 baris per panggilan (atau cari baris target dengan search_files dulu), hindari potongan kecil 50 baris.',
           parameters: {
             type: 'object',
             properties: {
@@ -1265,7 +1265,7 @@ export function getOpenAiToolDefinitions({ hasWorkspace, enableWeb, agentMode = 
           type: 'function',
           function: {
             name: 'propose_write_file',
-            description: 'Mengusulkan pembuatan file baru atau penulisan ulang seluruh isi file di folder kerja. Untuk perubahan kecil pada file yang sudah ada, utamakan edit_file. Perubahan akan ditampilkan ke pengguna sebagai diff untuk disetujui terlebih dahulu.',
+            description: 'Mengusulkan pembuatan file baru pendek atau penulisan ulang file singkat. Untuk mengubah file yang sudah ada atau menulis file >80 baris, WAJIB pecah menjadi beberapa edit_file kecil agar argumen JSON tidak terpotong batas token.',
             parameters: {
               type: 'object',
               properties: {

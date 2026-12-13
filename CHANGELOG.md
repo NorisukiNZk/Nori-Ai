@@ -1,0 +1,25 @@
+# Changelog Nori AI
+
+## v1.0.1
+
+Rilis perbaikan stabilitas agent lokal untuk pengeditan file besar dan sesi multi-langkah.
+
+### Perbaikan & Peningkatan
+- **Fix HTTP 500 `Failed to parse tool call arguments as JSON`:** Menambahkan `sanitizeToolCallArgs()` di `src/agent.js` agar argumen tool yang terpotong batas token atau tidak valid selalu disterilkan menjadi JSON valid sebelum dikirim ke `llama-server` pada ronde berikutnya, disertai instruksi pemulihan otomatis agar model memecah edit ke beberapa `edit_file` kecil.
+- **Kompresi argumen tool lama di konteks:** Penulisan file besar pada ronde sebelumnya kini diringkas otomatis menjadi JSON valid ringkas saat konteks menipis sehingga multi-edit file panjang tetap lega.
+- **Batas `max_tokens` adaptif + default `4096`:** Menaikkan default `maxTokens` dari `2048` ke `4096` (nol tambahan VRAM) dan membatasinya secara dinamis mengikuti sisa kapasitas `ctxSize`.
+- **Kuota ronde agent naik `12 -> 24` + efisiensi `read_file`:** Memperluas batas ronde agent menjadi 24 ronde dan mengarahkan `read_file` membaca blok 200-300 baris per panggilan agar file panjang tidak menghabiskan kuota ronde sebelum sempat mengedit.
+- **Penutupan ronde terakhir bersih:** Menambahkan instruksi wrap-up eksplisit di ronde terakhir dan menyaring tag `<tool_call>` mentah bila model tetap mencoba memanggil tool saat kuota habis.
+- **Pengujian:** Menambahkan 2 tes regresi (total 19/19 tes lulus).
+
+## v1.0.0
+
+Rilis perdana **Nori AI**, ruang kerja agent coding dan analisis sistem lokal berbasis `llama-server` (GGUF) serta API kompatibel OpenAI, berjalan di Node.js >= 24 tanpa dependensi npm eksternal.
+
+### Sorotan Rilis
+- **Agentic Studio IDE 3-Panel:** Activity Rail 52px, Sessions Drawer, Command Bar + Command Palette (`Ctrl+K`), Composer 2-tingkat (`@ File`), Resizable Right Inspector (`Files` dengan editor bernomor baris `Ctrl+S`, `Changes` dengan aksi massal & `Undo` persisten, `Terminal` dengan persetujuan langsung), serta Studio Status Bar 28px.
+- **Mode Plan, Act, dan Auto-tulis:** Mode `Plan` memblokir seluruh mutasi di sisi skema dan server; mode `Act` menjaga keamanan lewat diff per baris dan persetujuan perintah; `Auto-tulis` menyimpan edit langsung sambil tetap melindungi `delete_file` dan `run_command` dengan konfirmasi manual.
+- **10 Tool Sandboxed + Rollback Persisten:** `get_system_info`, `list_files`, `search_files`, `read_file`, `edit_file`, `propose_write_file`, `move_file`, `delete_file`, `run_command`, dan `web_search`, lengkap dengan tabel SQLite `proposals` untuk 1-klik `Undo` lintas restart.
+- **Manajemen Runtime & GPU 4 GB VRAM:** Peluncur `llama-server.exe` lokal dengan Flash Attention, KV cache `q8_0`, pemantau VRAM `nvidia-smi`, pengunduh model GGUF Hugging Face bawaan, plus dukungan endpoint eksternal kompatibel OpenAI.
+- **Matte Charcoal Dark + Warm Alabaster Light:** Kontras terverifikasi WCAG AA (`DESIGN.md`) dengan efek studio responsif yang menghormati `prefers-reduced-motion`.
+- **Desktop Launcher Windows (`NoriAI.exe`):** Pembungkus WPF + WebView2 (.NET 9) dengan Windows Job Object agar proses anak berhenti bersih saat jendela ditutup.

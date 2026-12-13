@@ -1,6 +1,6 @@
 {
   "name": "nori-ai",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Local AI workspace agent powered by llama-server (GGUF) and OpenAI-compatible backends.",
   "type": "module",
   "scripts": {
