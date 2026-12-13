@@ -21,6 +21,8 @@ import {
   createThinkTagParser,
   estimateContextUsage,
   estimateApiMessagesTokens,
+  detectRepetitionLoop,
+  collapseRepeatedText,
   sanitizeToolCallArgs,
   trimApiMessagesForContext,
   deriveChatTitle,
@@ -1013,6 +1015,213 @@ test('final round injects wrap-up notice and strips leaked raw <tool_call> tags'
     db.close();
     await new Promise((resolve) => mockLlm.close(() => resolve()));
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('buildLineDiff trims common prefix/suffix for large files and agent loop blocks duplicate edits/reads with clean paragraph breaks', async () => {
+  // Large 700-line file with a 2-line edit should produce exact +2/-0 diff instead of full-file fallback
+  const baseLines = Array.from({ length: 700 }, (_, i) => `line_${i + 1}`);
+  const editedLines = [...baseLines];
+  editedLines.splice(350, 0, 'added_a', 'added_b');
+  const largeDiff = buildLineDiff(baseLines.join('\n'), editedLines.join('\n'));
+  assert.equal(largeDiff.added, 2);
+  assert.equal(largeDiff.removed, 0);
+  assert.ok(largeDiff.lines.length < 15);
+
+  // Agent loop deduplicates identical pending edits + repeated reads and inserts paragraph break between rounds
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nori-loop-'));
+  fs.writeFileSync(path.join(tmp, 'test.cs'), 'RunA();\nRunB();\n', 'utf8');
+
+  let turnCall = 0;
+  const mockLlm = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      turnCall++;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const sendChunk = (delta, finishReason = null) => {
+        res.write(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: finishReason }] })}\n\n`);
+      };
+      if (turnCall === 1) {
+        sendChunk({ content: 'Langkah pertama:' });
+        sendChunk({
+          tool_calls: [
+            {
+              index: 0,
+              id: 'e1',
+              function: {
+                name: 'edit_file',
+                arguments: JSON.stringify({ path: 'test.cs', target: 'RunB();', replacement: 'RunB();\nRunC();' })
+              }
+            }
+          ]
+        }, 'tool_calls');
+      } else if (turnCall === 2) {
+        sendChunk({ content: 'Ulangi edit:' });
+        sendChunk({
+          tool_calls: [
+            {
+              index: 0,
+              id: 'e2',
+              function: {
+                name: 'edit_file',
+                arguments: JSON.stringify({ path: 'test.cs', target: 'RunB();', replacement: 'RunB();\nRunC();' })
+              }
+            }
+          ]
+        }, 'tool_calls');
+      } else if (turnCall === 3) {
+        sendChunk({
+          tool_calls: [
+            {
+              index: 0,
+              id: 'e3',
+              function: {
+                name: 'edit_file',
+                arguments: JSON.stringify({ path: 'test.cs', target: 'RunB();', replacement: 'RunB();\nRunC();' })
+              }
+            }
+          ]
+        }, 'tool_calls');
+      } else {
+        sendChunk({ content: 'Selesai dirangkum.' }, 'stop');
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+
+  await new Promise((resolve) => mockLlm.listen(0, '127.0.0.1', resolve));
+  const { port } = mockLlm.address();
+
+  const db = createDb(':memory:');
+  try {
+    const chat = db.createChat({ title: 'Loop Guard', workspacePath: tmp });
+    const proposals = createProposalStore({ db });
+    const runtime = {
+      getActiveInferenceTarget: () => ({
+        provider: 'llama-server',
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: '',
+        model: 'mock-qwen',
+        ctxSize: 8192,
+        hasVision: false,
+        settings: db.getSettings()
+      })
+    };
+    const agent = createAgentService({ db, runtime, proposals });
+
+    await agent.runChatTurn({
+      chatId: chat.id,
+      userText: 'Tambahkan RunC',
+      autoApply: false,
+      maxRounds: 10,
+      sendEvent: () => {}
+    });
+
+    // Stopped at round 4 (forced wrap-up) instead of spinning 10 rounds, and created only 1 proposal
+    assert.equal(turnCall, 4);
+    assert.equal(proposals.list(chat.id).length, 1);
+
+    const saved = db.getMessages(chat.id).at(-1);
+    assert.ok(saved.content.includes('Langkah pertama:\n\nUlangi edit:'));
+    assert.ok(saved.content.includes('Selesai dirangkum.'));
+  } finally {
+    db.close();
+    await new Promise((resolve) => mockLlm.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('streaming repetition loop circuit-breaker aborts runaway Qwen loop, sets penalties, and sanitizes poisoned history', async () => {
+  const repeatedLine =
+    'Sempurna! Sekarang mari saya baca file `MainWindow.xaml.cs` untuk melihat semua yang baru ditambahkan:';
+  assert.equal(detectRepetitionLoop(Array(4).fill(repeatedLine).join('\n')), true);
+  assert.equal(
+    detectRepetitionLoop('function a() {\n  return 1;\n}\nfunction b() {\n  return 2;\n}\n'),
+    false
+  );
+  const collapsed = collapseRepeatedText(Array(25).fill(repeatedLine).join('\n') + '\nSempurna! Sekarang mari');
+  assert.equal(collapsed, repeatedLine);
+
+  let sentPayload = null;
+  let chunksWritten = 0;
+  const mockLlm = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      sentPayload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      let i = 0;
+      const timer = setInterval(() => {
+        if (res.destroyed || i >= 80) {
+          clearInterval(timer);
+          if (!res.writableEnded) {
+            res.write('data: [DONE]\n\n');
+            res.end();
+          }
+          return;
+        }
+        i++;
+        chunksWritten++;
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `${repeatedLine}\n` } }] })}\n\n`);
+      }, 5);
+      res.on('close', () => clearInterval(timer));
+    });
+  });
+
+  await new Promise((resolve) => mockLlm.listen(0, '127.0.0.1', resolve));
+  const { port } = mockLlm.address();
+
+  const db = createDb(':memory:');
+  try {
+    const chat = db.createChat({ title: 'Loop Breaker Test' });
+    // Pre-populate a poisoned 30-line repeated message in history to verify formatMessageForApi sanitizes it
+    db.addMessage({ chatId: chat.id, role: 'user', content: 'tes awal' });
+    db.addMessage({
+      chatId: chat.id,
+      role: 'assistant',
+      content: Array(30).fill(repeatedLine).join('\n')
+    });
+
+    const proposals = createProposalStore({ db });
+    const runtime = {
+      getActiveInferenceTarget: () => ({
+        provider: 'llama-server',
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: '',
+        model: 'mock-qwen',
+        ctxSize: 8192,
+        hasVision: false,
+        settings: db.getSettings()
+      })
+    };
+    const agent = createAgentService({ db, runtime, proposals });
+
+    await agent.runChatTurn({
+      chatId: chat.id,
+      userText: 'lanjut ya',
+      sendEvent: () => {}
+    });
+
+    // 1. Sampling penalties were sent for llama-server
+    assert.ok(sentPayload.repeat_penalty > 1);
+    assert.ok(sentPayload.presence_penalty > 0);
+    assert.ok(sentPayload.min_p > 0);
+
+    // 2. Poisoned historical assistant message was collapsed before hitting the model
+    const histAssistant = sentPayload.messages.find((m) => m.role === 'assistant');
+    assert.equal(histAssistant.content, repeatedLine);
+
+    // 3. Runaway stream was aborted quickly (far below 80 chunks) and saved cleanly without 80x spam
+    assert.ok(chunksWritten < 15, `expected early abort, got ${chunksWritten} chunks`);
+    const saved = db.getMessages(chat.id).at(-1);
+    assert.match(saved.content, /Pengulangan teks dari model otomatis dihentikan/);
+    assert.equal(saved.content.split(repeatedLine).length - 1, 1);
+  } finally {
+    db.close();
+    mockLlm.closeAllConnections?.();
+    await new Promise((resolve) => mockLlm.close(() => resolve()));
   }
 });
 

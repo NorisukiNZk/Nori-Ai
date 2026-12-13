@@ -12,7 +12,7 @@
     <img src="https://img.shields.io/badge/Storage-SQLite%20WAL%20Built--in-1E2024?style=flat-square&logo=sqlite&logoColor=DFDFE3" alt="SQLite Built-in" />
     <img src="https://img.shields.io/badge/Runtime-llama.cpp%20GGUF%20%7C%20OpenAI%20API-285948?style=flat-square" alt="llama.cpp GGUF and OpenAI API" />
     <img src="https://img.shields.io/badge/Desktop-WPF%20WebView2%20.NET%209-1E2024?style=flat-square&logo=dotnet&logoColor=DFDFE3" alt="WPF WebView2 .NET 9" />
-    <img src="https://img.shields.io/badge/Tests-19%20Passing-285948?style=flat-square" alt="19 Tests Passing" />
+    <img src="https://img.shields.io/badge/Tests-21%20Passing-285948?style=flat-square" alt="21 Tests Passing" />
   </p>
 
   <p>
@@ -249,7 +249,7 @@ Nori-Ai/
 │   ├── ChildProcessJob.cs # Pembersihan otomatis proses anak via Windows Job Object
 │   └── App.xaml*          # Entrypoint aplikasi WPF
 ├── test/
-│   └── core.test.js       # 19 pengujian unit & integrasi HTTP E2E (node:test)
+│   └── core.test.js       # 21 pengujian unit & integrasi HTTP E2E (node:test)
 ├── DESIGN.md              # Dokumentasi sistem desain, rasio kontras WCAG AA, dan dial gerak
 └── package.json           # Skrip start, dev, test, build:exe (nol dependensi npm)
 ```

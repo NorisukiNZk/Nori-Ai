@@ -1,5 +1,18 @@
 # Changelog Nori AI
 
+## v1.0.2
+
+Rilis peningkatan ketahanan anti-loop untuk model lokal 4B serta diff presisi untuk file berukuran besar.
+
+### Perbaikan & Peningkatan
+- **Sampling anti-pengulangan untuk `llama-server`:** Mengirim parameter aman untuk kode (`top_p: 0.92`, `min_p: 0.05`, `repeat_penalty: 1.08`, `repeat_last_n: 256`, `presence_penalty: 0.45`) guna mencegah loop pengulangan kalimat pada model lokal Qwen3/Qwen3.5-4B.
+- **Pemutus loop real-time saat streaming (`detectRepetitionLoop`):** Otomatis memutus stream yang mengulang baris/blok identik 4 kali berturut-turut dan membersihkan ekor duplikat sebelum disimpan ke SQLite.
+- **Pembersih riwayat & `Compact` (`collapseRepeatedText`):** Otomatis merampingkan pesan lama yang terlanjur penuh pengulangan sebelum dikirim ulang ke model maupun saat meringkas percakapan.
+- **Loop breaker tool & anti-duplikat edit pending:** Memblokir pengulangan `read_file` identik tanpa perubahan file dan mencegah proposal `edit_file` ganda yang masih menunggu persetujuan, ditambah catatan `pendingProposalsNote` pada hasil `read_file`.
+- **Diff presisi file besar (`buildLineDiff`):** Memangkas prefix & suffix yang identik sebelum LCS sehingga perubahan kecil pada file >500 baris tampil ringkas (mis. `+2 / -0`) alih-alih seluruh file.
+- **Pemisah paragraf antar-ronde:** Menyisipkan jarak paragraf `\n\n` saat ronde agent baru mulai menulis teks agar kalimat tidak menempel.
+- **Pengujian:** Menambahkan 2 tes regresi baru (total 21/21 tes lulus).
+
 ## v1.0.1
 
 Rilis perbaikan stabilitas agent lokal untuk pengeditan file besar dan sesi multi-langkah.

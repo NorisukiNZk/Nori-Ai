@@ -280,29 +280,64 @@ export function applyTextEdit(oldText, { target, replacement, replaceAll = false
   return { newText, replacements: replaceAll ? count : 1 };
 }
 
-// Lightweight line diff for human-in-the-loop approval cards (LCS capped for large files)
+// Lightweight line diff for human-in-the-loop approval cards (trims common prefix/suffix before LCS)
 export function buildLineDiff(oldText, newText) {
   const oldLines = oldText === null ? [] : oldText.split(/\r?\n/);
   const newLines = newText.split(/\r?\n/);
 
-  if (oldLines.length * newLines.length > 250000) {
-    // shortcut: fallback to summary diff when files exceed ~500x500 lines, upgrade to Myers diff if editing huge files
-    const lines = [];
-    for (const l of oldLines.slice(0, 60)) lines.push({ type: 'del', text: l });
-    for (const l of newLines.slice(0, 120)) lines.push({ type: 'add', text: l });
+  let prefix = 0;
+  const minLen = Math.min(oldLines.length, newLines.length);
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) {
+    prefix++;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const oldMid = oldLines.slice(prefix, oldLines.length - suffix);
+  const newMid = newLines.slice(prefix, newLines.length - suffix);
+
+  if (oldMid.length === 0 && newMid.length === 0) {
+    return { added: 0, removed: 0, lines: [] };
+  }
+
+  const headCtx = [];
+  if (prefix > 2) headCtx.push({ type: 'gap', text: '...' });
+  for (let k = Math.max(0, prefix - 2); k < prefix; k++) {
+    headCtx.push({ type: 'ctx', text: oldLines[k] });
+  }
+
+  const tailCtx = [];
+  const tailStart = oldLines.length - suffix;
+  for (let k = tailStart; k < Math.min(oldLines.length, tailStart + 2); k++) {
+    tailCtx.push({ type: 'ctx', text: oldLines[k] });
+  }
+  if (suffix > 2) tailCtx.push({ type: 'gap', text: '...' });
+
+  if (oldMid.length * newMid.length > 250000) {
+    // shortcut: fallback to summary diff only when the changed middle region itself exceeds ~500x500 lines
+    const lines = [...headCtx];
+    for (const l of oldMid.slice(0, 60)) lines.push({ type: 'del', text: l });
+    for (const l of newMid.slice(0, 120)) lines.push({ type: 'add', text: l });
+    lines.push(...tailCtx);
     return {
-      added: newLines.length,
-      removed: oldLines.length,
-      lines
+      added: newMid.length,
+      removed: oldMid.length,
+      lines: lines.slice(0, 200)
     };
   }
 
-  const m = oldLines.length;
-  const n = newLines.length;
+  const m = oldMid.length;
+  const n = newMid.length;
   const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
   for (let i = m - 1; i >= 0; i--) {
     for (let j = n - 1; j >= 0; j--) {
-      dp[i][j] = oldLines[i] === newLines[j]
+      dp[i][j] = oldMid[i] === newMid[j]
         ? dp[i + 1][j + 1] + 1
         : Math.max(dp[i + 1][j], dp[i][j + 1]);
     }
@@ -314,30 +349,30 @@ export function buildLineDiff(oldText, newText) {
   let added = 0;
   let removed = 0;
   while (i < m && j < n) {
-    if (oldLines[i] === newLines[j]) {
-      ops.push({ type: 'ctx', text: oldLines[i] });
+    if (oldMid[i] === newMid[j]) {
+      ops.push({ type: 'ctx', text: oldMid[i] });
       i++;
       j++;
     } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      ops.push({ type: 'del', text: oldLines[i] });
+      ops.push({ type: 'del', text: oldMid[i] });
       removed++;
       i++;
     } else {
-      ops.push({ type: 'add', text: newLines[j] });
+      ops.push({ type: 'add', text: newMid[j] });
       added++;
       j++;
     }
   }
   while (i < m) {
-    ops.push({ type: 'del', text: oldLines[i++] });
+    ops.push({ type: 'del', text: oldMid[i++] });
     removed++;
   }
   while (j < n) {
-    ops.push({ type: 'add', text: newLines[j++] });
+    ops.push({ type: 'add', text: newMid[j++] });
     added++;
   }
 
-  // Keep changed lines plus 2 lines of surrounding context
+  // Keep changed lines plus 2 lines of surrounding context inside the middle region
   const keep = new Uint8Array(ops.length);
   for (let idx = 0; idx < ops.length; idx++) {
     if (ops[idx].type !== 'ctx') {
@@ -346,7 +381,7 @@ export function buildLineDiff(oldText, newText) {
       }
     }
   }
-  const compact = [];
+  const compact = [...headCtx];
   let skipping = false;
   for (let idx = 0; idx < ops.length; idx++) {
     if (keep[idx]) {
@@ -357,6 +392,7 @@ export function buildLineDiff(oldText, newText) {
       compact.push({ type: 'gap', text: '...' });
     }
   }
+  compact.push(...tailCtx);
 
   return { added, removed, lines: compact.slice(0, 200) };
 }

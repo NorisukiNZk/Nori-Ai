@@ -108,6 +108,116 @@ export function estimateApiMessagesTokens(apiMessages) {
   return Math.ceil(chars / 3.8);
 }
 
+export function detectRepetitionLoop(text) {
+  const raw = String(text || '');
+  if (raw.length < 140) return false;
+  const tail = raw.slice(-2000);
+
+  // 1. Fast O(1) contiguous repeating block detector (28..420 chars repeated 4x back-to-back)
+  const anchor = tail.slice(-28);
+  if (anchor.trim().length >= 20) {
+    const prev = tail.lastIndexOf(anchor, tail.length - 29);
+    if (prev !== -1) {
+      const period = tail.length - 28 - prev;
+      if (period >= 28 && period <= 420 && tail.length >= period * 4) {
+        const unit = tail.slice(-period);
+        if (tail.endsWith(unit.repeat(4))) return true;
+      }
+    }
+  }
+
+  // 2. Repeated identical long lines (catches line-by-line or alternating 2-line loops)
+  const nonEmpty = tail
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length >= 24);
+  if (nonEmpty.length >= 4) {
+    const last = nonEmpty[nonEmpty.length - 1];
+    let run = 1;
+    for (let i = nonEmpty.length - 2; i >= 0 && nonEmpty[i] === last; i--) {
+      run++;
+      if (run >= 4) return true;
+    }
+    const recent = nonEmpty.slice(-10);
+    const freq = new Map();
+    for (const line of recent) {
+      if (line.length < 28) continue;
+      const count = (freq.get(line) || 0) + 1;
+      if (count >= 5) return true;
+      freq.set(line, count);
+    }
+  }
+
+  return false;
+}
+
+export function collapseRepeatedText(text) {
+  const raw = String(text || '');
+  if (raw.length < 120) return raw;
+
+  const lines = raw.split(/\r?\n/);
+  const out = [];
+  const blockMatches = (startA, startB, len) => {
+    for (let j = 0; j < len; j++) {
+      if (lines[startA + j].trim() !== lines[startB + j].trim()) return false;
+    }
+    return true;
+  };
+  const blockContentLen = (start, len) => {
+    let total = 0;
+    for (let j = 0; j < len; j++) total += lines[start + j].trim().length;
+    return total;
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    let collapsed = false;
+    const maxBlock = Math.min(6, Math.floor((lines.length - i) / 3));
+    for (let k = 1; k <= maxBlock; k++) {
+      if (blockContentLen(i, k) < 24) continue;
+      if (blockMatches(i, i + k, k) && blockMatches(i, i + 2 * k, k)) {
+        for (let j = 0; j < k; j++) out.push(lines[i + j]);
+        let next = i + k;
+        while (next + k <= lines.length && blockMatches(i, next, k)) {
+          next += k;
+        }
+        // Also drop a final truncated prefix of the same repeated block if present at EOF
+        if (next < lines.length && lines[i].trim().length >= 24) {
+          const rem = lines[next].trim();
+          if (rem.length >= 12 && lines[i].trim().startsWith(rem)) {
+            next++;
+          }
+        }
+        i = next;
+        collapsed = true;
+        break;
+      }
+    }
+    if (!collapsed) {
+      let line = lines[i];
+      // Collapse inline repetition inside a single oversized line without newlines
+      if (line.length > 360) {
+        const anchor = line.slice(-28);
+        if (anchor.trim().length >= 20) {
+          const prev = line.lastIndexOf(anchor, line.length - 29);
+          const period = prev !== -1 ? line.length - 28 - prev : 0;
+          if (period >= 28 && period <= 360) {
+            const unit = line.slice(-period);
+            const firstIdx = line.indexOf(unit);
+            if (firstIdx !== -1 && line.indexOf(unit.repeat(3), firstIdx) !== -1) {
+              line = line.slice(0, firstIdx + period);
+            }
+          }
+        }
+      }
+      out.push(line);
+      i++;
+    }
+  }
+
+  return out.join('\n').trim();
+}
+
 export function sanitizeToolCallArgs(rawArgs) {
   const text = typeof rawArgs === 'string' ? rawArgs.trim() : '';
   if (!text) return { valid: true, args: {}, safeJson: '{}', hintPath: '' };
@@ -284,7 +394,7 @@ function formatMessageForApi(msg, allowImages) {
     : [];
   const textFiles = (msg.attachments || []).filter((a) => a.type === 'text' && a.content);
 
-  let textBody = msg.content || '';
+  let textBody = collapseRepeatedText(msg.content || '');
   if (textFiles.length > 0) {
     const blocks = textFiles.map((f) => `[Lampiran: ${f.name}]\n${f.content.slice(0, 12000)}`);
     textBody = `${textBody}\n\n${blocks.join('\n\n')}`.trim();
@@ -334,17 +444,37 @@ async function streamCompletionOnce({
 
   if (target.provider === 'llama-server') {
     body.chat_template_kwargs = { enable_thinking: Boolean(enableThinking) };
+    // Coding-safe anti-repetition sampling defaults to prevent Qwen3/4B verbatim loops
+    body.top_p = 0.92;
+    body.min_p = 0.05;
+    body.repeat_penalty = 1.08;
+    body.repeat_last_n = 256;
+    body.presence_penalty = 0.45;
+  }
+
+  const localAbort = new AbortController();
+  const onParentAbort = () => localAbort.abort();
+  if (signal) {
+    if (signal.aborted) localAbort.abort();
+    else signal.addEventListener('abort', onParentAbort, { once: true });
   }
 
   const startMs = Date.now();
-  const res = await fetch(`${target.baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal
-  });
+  let res;
+  try {
+    res = await fetch(`${target.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: localAbort.signal
+    });
+  } catch (err) {
+    signal?.removeEventListener('abort', onParentAbort);
+    throw err;
+  }
 
   if (!res.ok) {
+    signal?.removeEventListener('abort', onParentAbort);
     const errText = await res.text().catch(() => '');
     throw new Error(`Model API error (HTTP ${res.status}): ${errText.slice(0, 260)}`);
   }
@@ -360,77 +490,116 @@ async function streamCompletionOnce({
   let usage = null;
   let timings = null;
   let completionChunks = 0;
+  let loopDetected = false;
+  let lastContentLoopCheck = 0;
+  let lastThinkLoopCheck = 0;
   const toolCallsMap = new Map();
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
 
-    let nl;
-    while ((nl = buffer.indexOf('\n')) !== -1) {
-      const rawLine = buffer.slice(0, nl).trim();
-      buffer = buffer.slice(nl + 1);
-      if (!rawLine || !rawLine.startsWith('data:')) continue;
-      const payload = rawLine.slice(5).trim();
-      if (payload === '[DONE]') continue;
+      let nl;
+      while ((nl = buffer.indexOf('\n')) !== -1) {
+        const rawLine = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!rawLine || !rawLine.startsWith('data:')) continue;
+        const payload = rawLine.slice(5).trim();
+        if (payload === '[DONE]') continue;
 
-      let parsed;
-      try {
-        parsed = JSON.parse(payload);
-      } catch {
-        continue;
-      }
-
-      if (parsed.error) {
-        const errMsg = parsed.error.message || JSON.stringify(parsed.error);
-        throw new Error(`Model API stream error: ${String(errMsg).slice(0, 260)}`);
-      }
-      if (parsed.usage) usage = parsed.usage;
-      if (parsed.timings) timings = parsed.timings;
-
-      const choice = parsed.choices?.[0];
-      if (!choice) continue;
-      if (choice.finish_reason) finishReason = choice.finish_reason;
-
-      const delta = choice.delta || {};
-
-      if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
-        completionChunks++;
-        fullThinking += delta.reasoning_content;
-        onThinkingDelta(delta.reasoning_content);
-      }
-
-      if (typeof delta.content === 'string' && delta.content.length > 0) {
-        completionChunks++;
-        const split = tagParser.push(delta.content);
-        if (split.thinking) {
-          fullThinking += split.thinking;
-          onThinkingDelta(split.thinking);
+        let parsed;
+        try {
+          parsed = JSON.parse(payload);
+        } catch {
+          continue;
         }
-        if (split.content) {
-          fullContent += split.content;
-          onContentDelta(split.content);
-        }
-      }
 
-      if (Array.isArray(delta.tool_calls)) {
-        for (const tc of delta.tool_calls) {
-          const idx = tc.index ?? 0;
-          if (!toolCallsMap.has(idx)) {
-            toolCallsMap.set(idx, {
-              id: tc.id || `call_${idx}_${Date.now()}`,
-              type: 'function',
-              function: { name: '', arguments: '' }
-            });
+        if (parsed.error) {
+          const errMsg = parsed.error.message || JSON.stringify(parsed.error);
+          throw new Error(`Model API stream error: ${String(errMsg).slice(0, 260)}`);
+        }
+        if (parsed.usage) usage = parsed.usage;
+        if (parsed.timings) timings = parsed.timings;
+
+        const choice = parsed.choices?.[0];
+        if (!choice) continue;
+        if (choice.finish_reason) finishReason = choice.finish_reason;
+
+        const delta = choice.delta || {};
+
+        if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
+          completionChunks++;
+          fullThinking += delta.reasoning_content;
+          onThinkingDelta(delta.reasoning_content);
+        }
+
+        if (typeof delta.content === 'string' && delta.content.length > 0) {
+          completionChunks++;
+          const split = tagParser.push(delta.content);
+          if (split.thinking) {
+            fullThinking += split.thinking;
+            onThinkingDelta(split.thinking);
           }
-          const entry = toolCallsMap.get(idx);
-          if (tc.id) entry.id = tc.id;
-          if (tc.function?.name) entry.function.name += tc.function.name;
-          if (tc.function?.arguments) entry.function.arguments += tc.function.arguments;
+          if (split.content) {
+            fullContent += split.content;
+            onContentDelta(split.content);
+          }
+        }
+
+        if (Array.isArray(delta.tool_calls)) {
+          for (const tc of delta.tool_calls) {
+            const idx = tc.index ?? 0;
+            if (!toolCallsMap.has(idx)) {
+              toolCallsMap.set(idx, {
+                id: tc.id || `call_${idx}_${Date.now()}`,
+                type: 'function',
+                function: { name: '', arguments: '' }
+              });
+            }
+            const entry = toolCallsMap.get(idx);
+            if (tc.id) entry.id = tc.id;
+            if (tc.function?.name) entry.function.name += tc.function.name;
+            if (tc.function?.arguments) entry.function.arguments += tc.function.arguments;
+          }
+        }
+
+        if (
+          fullContent.length - lastContentLoopCheck >= 48 &&
+          detectRepetitionLoop(fullContent)
+        ) {
+          lastContentLoopCheck = fullContent.length;
+          loopDetected = true;
+          finishReason = 'repetition_loop';
+          localAbort.abort();
+          break;
+        }
+        if (fullContent.length - lastContentLoopCheck >= 48) {
+          lastContentLoopCheck = fullContent.length;
+        }
+
+        if (
+          fullThinking.length - lastThinkLoopCheck >= 64 &&
+          detectRepetitionLoop(fullThinking)
+        ) {
+          lastThinkLoopCheck = fullThinking.length;
+          loopDetected = true;
+          finishReason = 'repetition_loop';
+          localAbort.abort();
+          break;
+        }
+        if (fullThinking.length - lastThinkLoopCheck >= 64) {
+          lastThinkLoopCheck = fullThinking.length;
         }
       }
+      if (loopDetected) break;
     }
+  } catch (err) {
+    if (!loopDetected) throw err;
+  } finally {
+    signal?.removeEventListener('abort', onParentAbort);
+    reader.cancel().catch(() => {});
   }
 
   const tail = tagParser.flush();
@@ -459,10 +628,11 @@ async function streamCompletionOnce({
     .filter((tc) => tc.function.name);
 
   return {
-    content: fullContent,
-    thinking: fullThinking,
+    content: loopDetected ? collapseRepeatedText(fullContent) : fullContent,
+    thinking: loopDetected ? collapseRepeatedText(fullThinking) : fullThinking,
     toolCalls,
     finishReason,
+    loopDetected,
     effectiveMaxTokens,
     usage,
     tokensPerSec,
@@ -553,6 +723,9 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
         maxChars: readCharCap,
         withLineNumbers: true
       });
+      const pendingForFile = proposals
+        .list(chatId)
+        .filter((p) => p.status === 'pending' && p.path === res.path);
       return {
         label: `Membaca file: ${res.path}`,
         detail: `baris ${res.startLine}-${res.endLine} / ${res.totalLines}`,
@@ -562,6 +735,11 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
           lines: `${res.startLine}-${res.endLine} / ${res.totalLines}`,
           truncated: res.truncated,
           ...(res.truncated ? { hint: 'Output dipotong; panggil read_file lagi dengan start_line dan end_line.' } : {}),
+          ...(pendingForFile.length > 0
+            ? {
+                pendingProposalsNote: `Ada ${pendingForFile.length} usulan perubahan yang masih menunggu persetujuan pengguna di file ini (belum tertulis ke disk). JANGAN ulangi edit yang sama atau baca ulang baris yang sama.`
+              }
+            : {}),
           content: res.content
         })
       };
@@ -827,26 +1005,29 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
       let lastMetrics = {};
 
       const MAX_ROUNDS = Math.max(2, Number(maxRounds) || 24);
+      const READ_TOOLS = new Set(['read_file', 'list_files', 'search_files']);
+      const seenReadCalls = new Set();
+      const seenPendingEdits = new Set();
+      let consecutiveLoopHits = 0;
+      let forceWrapUp = false;
+
       for (let round = 0; round < MAX_ROUNDS; round++) {
-        // Disable tools on the final round and notify the model so it wraps up cleanly without leaking raw <tool_call> tags
-        const isFinalRound = round === MAX_ROUNDS - 1;
+        // Disable tools on the final round or after repeated identical calls so the model wraps up cleanly
+        const isFinalRound = round === MAX_ROUNDS - 1 || forceWrapUp;
         const roundTools = isFinalRound ? [] : tools;
+        const wrapUpInstruction = forceWrapUp
+          ? 'Terdeteksi pengulangan panggilan tool yang sama berturut-turut. JANGAN memanggil tool atau menulis tag <tool_call> lagi. Rangkum perubahan yang sudah dibuat dan tanyakan apakah pengguna ingin menyetujui atau melanjutkan ke langkah berikutnya.'
+          : 'Batas maksimum langkah tool dalam satu giliran telah tercapai. JANGAN memanggil tool atau menulis tag <tool_call> lagi. Rangkum progres yang sudah selesai, sebutkan langkah tersisa secara singkat, dan beri tahu pengguna bahwa mereka dapat mengetik "lanjutkan" untuk meneruskan.';
         const roundInputMessages =
           isFinalRound && round > 0 && tools.length > 0
-            ? [
-                ...apiMessages,
-                {
-                  role: 'system',
-                  content:
-                    'Batas maksimum langkah tool dalam satu giliran telah tercapai. JANGAN memanggil tool atau menulis tag <tool_call> lagi. Rangkum progres yang sudah selesai, sebutkan langkah tersisa secara singkat, dan beri tahu pengguna bahwa mereka dapat mengetik "lanjutkan" untuk meneruskan.'
-                }
-              ]
+            ? [...apiMessages, { role: 'system', content: wrapUpInstruction }]
             : apiMessages;
         const guarded = trimApiMessagesForContext(roundInputMessages, {
           ctxSize: target.ctxSize,
           maxTokens: target.settings.maxTokens
         });
         let finalRoundBuf = '';
+        let roundEmittedContent = false;
         const result = await streamCompletionOnce({
           target,
           apiMessages: guarded.messages,
@@ -862,6 +1043,12 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
               finalRoundBuf += delta;
               return;
             }
+            if (!roundEmittedContent && delta && totalContent.length > 0 && !totalContent.endsWith('\n\n')) {
+              const sep = totalContent.endsWith('\n') ? '\n' : '\n\n';
+              totalContent += sep;
+              sendEvent('content', { delta: sep });
+            }
+            if (delta) roundEmittedContent = true;
             totalContent += delta;
             sendEvent('content', { delta });
           }
@@ -871,14 +1058,15 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
           let cleanedFinal = finalRoundBuf
             .replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '')
             .trim();
+          const fallbackNote = forceWrapUp
+            ? 'Sesi dijeda otomatis untuk mencegah pengulangan langkah yang sama. Tinjau perubahan di panel Changes, lalu ketik "lanjutkan" jika masih ada bagian yang perlu diselesaikan.'
+            : 'Batas langkah tool dalam satu giliran tercapai. Ketik "lanjutkan" agar saya meneruskan langkah berikutnya.';
           if (!cleanedFinal) {
-            cleanedFinal =
-              'Batas langkah tool dalam satu giliran tercapai. Ketik "lanjutkan" agar saya meneruskan langkah berikutnya.';
+            cleanedFinal = fallbackNote;
           } else if (cleanedFinal !== finalRoundBuf.trim()) {
-            cleanedFinal +=
-              '\n\nBatas langkah tool dalam satu giliran tercapai. Ketik "lanjutkan" agar saya meneruskan langkah berikutnya.';
+            cleanedFinal += `\n\n${fallbackNote}`;
           }
-          const sep = totalContent && !totalContent.endsWith('\n') ? '\n\n' : '';
+          const sep = totalContent && !totalContent.endsWith('\n\n') ? (totalContent.endsWith('\n') ? '\n' : '\n\n') : '';
           const emitted = `${sep}${cleanedFinal}`;
           totalContent += emitted;
           sendEvent('content', { delta: emitted });
@@ -892,7 +1080,17 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
           elapsedMs: result.elapsedMs
         };
 
-        if (!result.toolCalls.length) {
+        if (result.loopDetected) {
+          totalContent = collapseRepeatedText(totalContent);
+          totalThinking = collapseRepeatedText(totalThinking);
+          const loopNotice =
+            '\n\n[Pengulangan teks dari model otomatis dihentikan agar konteks tidak penuh. Klik Compact di kanan atas atau mulai sesi baru jika percakapan sudah panjang.]';
+          totalContent += loopNotice;
+          sendEvent('content', { delta: loopNotice });
+          break;
+        }
+
+        if (!result.toolCalls.length || isFinalRound) {
           break;
         }
 
@@ -958,6 +1156,43 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
             continue;
           }
 
+          // Guard against 4B model loops repeating identical read calls or duplicate pending edits
+          const canonicalKey = `${tc.function.name}:${JSON.stringify(argCheck.args)}`;
+          if (READ_TOOLS.has(tc.function.name) && seenReadCalls.has(canonicalKey)) {
+            consecutiveLoopHits++;
+            toolEvent.status = 'done';
+            toolEvent.detail = 'Sudah dibaca sebelumnya (lewati pengulangan)';
+            sendEvent('tool_done', toolEvent);
+            apiMessages.push({
+              role: 'tool',
+              tool_call_id: tc.id,
+              content: JSON.stringify({
+                notice:
+                  'Hasil pembacaan persis ini sudah ada di riwayat ronde sebelumnya dan file belum berubah. JANGAN panggil tool yang sama lagi; langsung lanjutkan edit atau selesaikan jawaban.'
+              })
+            });
+            if (consecutiveLoopHits >= 2) forceWrapUp = true;
+            continue;
+          }
+
+          if (!effectiveAutoApply && (tc.function.name === 'edit_file' || tc.function.name === 'propose_write_file') && seenPendingEdits.has(canonicalKey)) {
+            consecutiveLoopHits++;
+            toolEvent.status = 'done';
+            toolEvent.detail = 'Usulan edit identik sudah menunggu persetujuan';
+            sendEvent('tool_done', toolEvent);
+            apiMessages.push({
+              role: 'tool',
+              tool_call_id: tc.id,
+              content: JSON.stringify({
+                status: 'already_pending',
+                message:
+                  'Usulan edit persis sama sudah ada dan menunggu persetujuan pengguna. JANGAN ulangi edit ini; lanjutkan ke bagian lain atau rangkum perubahan.'
+              })
+            });
+            if (consecutiveLoopHits >= 2) forceWrapUp = true;
+            continue;
+          }
+
           try {
             const execRes = await executeToolCall({
               chatId,
@@ -970,6 +1205,16 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
               signal: controller.signal,
               sendEvent
             });
+            consecutiveLoopHits = 0;
+            if (READ_TOOLS.has(tc.function.name)) {
+              seenReadCalls.add(canonicalKey);
+            } else if (MUTATING_TOOLS.has(tc.function.name)) {
+              if (effectiveAutoApply || tc.function.name === 'run_command') {
+                seenReadCalls.clear();
+              } else if (tc.function.name === 'edit_file' || tc.function.name === 'propose_write_file') {
+                seenPendingEdits.add(canonicalKey);
+              }
+            }
             toolEvent.label = execRes.label;
             toolEvent.detail = execRes.detail;
             toolEvent.status = execRes.commandMeta?.status === 'error' ? 'error' : 'done';
@@ -1035,10 +1280,14 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
     }
 
     const target = runtime.getActiveInferenceTarget();
-    const keepRecent = messages.slice(-2);
+    const keepRecent = messages.slice(-2).map((m) => ({
+      ...m,
+      content: collapseRepeatedText(m.content || ''),
+      thinking: collapseRepeatedText(m.thinking || '')
+    }));
     const toSummarize = messages.slice(0, -2);
     const transcript = toSummarize
-      .map((m) => `${m.role === 'user' ? 'Pengguna' : 'Asisten'}: ${m.content.slice(0, 1200)}`)
+      .map((m) => `${m.role === 'user' ? 'Pengguna' : 'Asisten'}: ${collapseRepeatedText(m.content || '').slice(0, 1200)}`)
       .join('\n\n');
 
     const headers = { 'Content-Type': 'application/json' };
