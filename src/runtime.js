@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn, execFile } from 'node:child_process';
@@ -56,6 +57,39 @@ function execFileAsync(cmd, args, timeout = 3000) {
       else resolve({ stdout, stderr });
     });
   });
+}
+
+function checkPortAvailable(host, port) {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.unref();
+    probe.once('error', (err) => {
+      if (err.code === 'EADDRINUSE') {
+        reject(
+          new Error(
+            `Port ${port} di ${host} sudah dipakai proses lain (kemungkinan llama-server lama masih berjalan). Tutup proses tersebut atau ubah port di menu Runtime & GPU.`
+          )
+        );
+      } else {
+        resolve();
+      }
+    });
+    probe.once('listening', () => {
+      probe.close(() => resolve());
+    });
+    probe.listen({ port, host, exclusive: true });
+  });
+}
+
+function terminateChildTree(child) {
+  if (!child?.pid) return;
+  if (process.platform === 'win32') {
+    execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {});
+    return;
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {}
 }
 
 export function createRuntimeManager({ rootDir, db }) {
@@ -334,11 +368,12 @@ export function createRuntimeManager({ rootDir, db }) {
         done();
       }
       setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {}
+        if (!settled) terminateChildTree(child);
+      }, 1200).unref?.();
+      setTimeout(() => {
+        if (!settled) terminateChildTree(child);
         done();
-      }, 3000);
+      }, 3000).unref?.();
     });
     return getStatus();
   }
@@ -359,17 +394,20 @@ export function createRuntimeManager({ rootDir, db }) {
     }
 
     await stop();
+    const host = settings.llamaHost || '127.0.0.1';
+    const port = Number(settings.llamaPort) || 11435;
+    await checkPortAvailable(host, port);
+
     lastError = '';
     state = 'starting';
     activeConfig = { ...settings };
 
-    const host = settings.llamaHost || '127.0.0.1';
-    const port = Number(settings.llamaPort) || 11435;
     const args = [
       '--host', host,
       '--port', String(port),
       '-m', settings.modelPath,
       '-c', String(Number(settings.ctxSize) || 8192),
+      '-np', '1',
       '-ngl', String(settings.gpuLayers ?? 99),
       '-fa', settings.flashAttn || 'on',
       '-ctk', settings.cacheTypeK || 'q8_0',
@@ -417,7 +455,11 @@ export function createRuntimeManager({ rootDir, db }) {
       if (proc === child) {
         proc = null;
         if (state === 'starting' || (code !== 0 && code !== null)) {
-          earlyExitError = `llama-server berhenti (kode ${code ?? signal}). Cek log untuk detail VRAM atau flag.`;
+          const recentLogs = logs.slice(-20).join('\n');
+          const looksOom = /out of memory|cudamalloc|failed to allocate|alloc_tensor|vram|ggml_assert/i.test(recentLogs);
+          earlyExitError = looksOom
+            ? `llama-server berhenti (kode ${code ?? signal}) karena VRAM/memori GPU tidak cukup. Turunkan Context Size (misal 8192) atau kurangi GPU Layers.`
+            : `llama-server berhenti (kode ${code ?? signal}). Cek log untuk detail VRAM atau flag.`;
           lastError = earlyExitError;
           state = 'error';
         } else {

@@ -24,7 +24,21 @@
 <body>
   <a class="skip-link" href="#main-workspace">Langsung ke area kerja utama</a>
 
-  <div class="studio-shell" id="appShell">
+  <div class="boot-splash" id="appBootSplash" role="status" aria-live="polite" aria-label="Memuat Nori AI Studio">
+    <div class="boot-card">
+      <div class="boot-avatar-frame">
+        <img class="boot-avatar" src="/nori-avatar.png" alt="Nori AI" width="68" height="68" fetchpriority="high" />
+      </div>
+      <div class="boot-brand">
+        <strong class="boot-title">Nori AI</strong>
+        <span class="boot-kicker mono">AGENTIC STUDIO</span>
+      </div>
+      <div class="boot-track" aria-hidden="true"><span class="boot-bar"></span></div>
+      <span class="boot-status mono" id="bootStatusText">Menyiapkan ruang kerja...</span>
+    </div>
+  </div>
+
+  <div class="studio-shell studio-entering" id="appShell">
     <div class="drawer-backdrop" id="sidebarBackdrop" hidden></div>
     <div class="drawer-backdrop inspector-backdrop" id="inspectorBackdrop" hidden></div>
 
@@ -107,7 +121,7 @@
       <aside class="sidebar sessions-drawer" id="sidebar" aria-label="Daftar sesi percakapan">
         <div class="sidebar-head">
           <div class="brand-mark">
-            <span class="brand-name">Nori AI</span>
+            <span class="brand-name">Sesi Chat</span>
             <span class="history-count-pill mono" id="historyCount">0</span>
           </div>
           <div class="pane-head-actions">
@@ -135,19 +149,42 @@
         <section class="history-section" aria-label="Riwayat sesi">
           <div class="history-search-wrap">
             <label for="historySearchInput" class="sr-only">Cari riwayat percakapan</label>
-            <input
-              type="search"
-              id="historySearchInput"
-              class="input input-sm"
-              placeholder="Cari sesi atau isi chat..."
-              autocomplete="off"
-            />
+            <div class="history-search-box">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <path d="M20 20l-3.5-3.5" />
+              </svg>
+              <input
+                type="search"
+                id="historySearchInput"
+                class="history-search-input"
+                placeholder="Cari judul atau isi chat..."
+                autocomplete="off"
+              />
+              <span class="search-meta mono" id="historySearchMeta" hidden></span>
+              <button
+                type="button"
+                class="history-search-clear"
+                id="historySearchClearBtn"
+                aria-label="Bersihkan pencarian sesi"
+                title="Bersihkan pencarian"
+                hidden
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M6 6l12 12M18 6L6 18" />
+                </svg>
+              </button>
+            </div>
           </div>
           <div class="history-list" id="historyList" role="list"></div>
         </section>
 
         <footer class="sidebar-footer">
-          <button type="button" class="btn btn-outline btn-sm btn-full" id="memoryBtn" title="Kelola catatan memori persisten">
+          <button type="button" class="btn btn-outline btn-sm btn-full sidebar-memory-btn" id="memoryBtn" title="Kelola catatan memori persisten">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <path d="M5 4h10l4 4v12H5V4z" />
+              <path d="M9 12h6M9 16h4" />
+            </svg>
             <span>Memori Persisten</span>
           </button>
 
@@ -349,13 +386,23 @@
               <div class="inspector-header">
                 <div class="inspector-tabs" id="inspectorTabs" role="tablist" aria-label="Tab Inspector">
                   <button type="button" class="inspector-tab active" role="tab" aria-selected="true" aria-controls="inspectorTabFiles" id="tabBtnFiles" data-inspector-tab="files">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                      <path d="M3 6h6l2 2h10v11H3V6z" />
+                    </svg>
                     <span>Files</span>
+                    <span class="tab-count neutral mono" id="inspectorFilesCount" hidden>0</span>
                   </button>
                   <button type="button" class="inspector-tab" role="tab" aria-selected="false" aria-controls="inspectorTabChanges" id="tabBtnChanges" data-inspector-tab="changes">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                      <path d="M12 5v14M5 12h14" />
+                    </svg>
                     <span>Changes</span>
                     <span class="tab-count mono" id="inspectorChangesCount" hidden>0</span>
                   </button>
                   <button type="button" class="inspector-tab" role="tab" aria-selected="false" aria-controls="inspectorTabTerminal" id="tabBtnTerminal" data-inspector-tab="terminal">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                      <path d="M4 17l6-5-6-5M12 19h8" />
+                    </svg>
                     <span>Terminal</span>
                     <span class="tab-count mono" id="inspectorTerminalCount" hidden>0</span>
                   </button>
@@ -374,18 +421,38 @@
                 </div>
               </div>
 
-              <!-- Inspector Tab 1: Files & Line-Numbered Editor -->
+              <!-- Inspector Tab 1: Files & Pro Code Editor -->
               <div class="inspector-panel active" id="inspectorTabFiles" role="tabpanel" aria-labelledby="tabBtnFiles">
-                <div class="inspector-toolbar">
-                  <span class="workspace-path-inline mono" id="filesWorkspacePath">Belum ada folder dipilih</span>
+                <div class="inspector-toolbar inspector-ws-bar">
+                  <button type="button" class="ws-path-trigger mono" id="pickWorkspaceFilesBtn" title="Ganti folder kerja proyek">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                      <path d="M3 6h6l2 2h10v11H3V6z" />
+                    </svg>
+                    <span class="workspace-path-inline" id="filesWorkspacePath">Belum ada folder dipilih</span>
+                  </button>
                   <div class="pane-head-actions">
-                    <button type="button" class="btn btn-outline btn-xs" id="pickWorkspaceFilesBtn">Folder</button>
-                    <button type="button" class="btn btn-ghost btn-xs" id="refreshTreeBtn">Segarkan</button>
+                    <button type="button" class="icon-btn icon-btn-sm" id="toggleCollapseDirsBtn" aria-label="Ciutkan atau buka semua folder" title="Ciutkan semua folder">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <path d="M7 9l5-4 5 4M7 15l5 4 5-4" />
+                      </svg>
+                    </button>
+                    <button type="button" class="icon-btn icon-btn-sm" id="refreshTreeBtn" aria-label="Segarkan daftar file" title="Segarkan daftar file">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <path d="M20 11a8 8 0 1 0 2 5.3M20 4v7h-7" />
+                      </svg>
+                    </button>
                   </div>
                 </div>
                 <div class="inspector-filter-wrap">
-                  <label for="filesFilterInput" class="sr-only">Filter daftar file</label>
-                  <input type="search" id="filesFilterInput" class="input input-sm mono" placeholder="Filter file proyek..." autocomplete="off" />
+                  <div class="inspector-search-box">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <circle cx="11" cy="11" r="7" />
+                      <path d="M20 20l-3.5-3.5" />
+                    </svg>
+                    <label for="filesFilterInput" class="sr-only">Filter daftar file</label>
+                    <input type="search" id="filesFilterInput" class="inspector-search-input mono" placeholder="Cari file di proyek..." autocomplete="off" />
+                    <span class="search-meta mono" id="filesMatchMeta" hidden></span>
+                  </div>
                 </div>
                 <div class="inspector-files-split" id="inspectorFilesSplit">
                   <div class="files-tree-list" id="filesTreeList"></div>
@@ -393,12 +460,26 @@
                     <div class="editor-subhead">
                       <div class="editor-title-wrap">
                         <div class="editor-path-row">
+                          <span class="editor-lang-pill mono" id="canvasLangBadge" hidden>TXT</span>
                           <strong class="mono editor-path" id="canvasFileName">Pratinjau File</strong>
                           <span class="dirty-tag" id="canvasDirtyTag" hidden>Diubah</span>
                         </div>
-                        <span class="mono muted-text editor-meta" id="canvasFileMeta"></span>
                       </div>
                       <div class="pane-head-actions">
+                        <button type="button" class="icon-btn icon-btn-sm" id="mentionOpenFileBtn" aria-label="Sisipkan file ke prompt" title="Sisipkan @file ke chat">
+                          <span class="mono" style="font-size: 12px; font-weight: 700;">@</span>
+                        </button>
+                        <button type="button" class="icon-btn icon-btn-sm" id="copyCanvasPathBtn" aria-label="Salin path file" title="Salin path file">
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                            <rect x="9" y="9" width="11" height="11" rx="2" />
+                            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                          </svg>
+                        </button>
+                        <button type="button" class="icon-btn icon-btn-sm" id="toggleFocusEditorBtn" aria-pressed="false" aria-label="Perluas editor penuh" title="Perluas editor (sembunyikan daftar file)">
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                            <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+                          </svg>
+                        </button>
                         <button type="button" class="btn btn-primary btn-xs" id="saveCanvasBtn" disabled title="Simpan perubahan (Ctrl+S)">Simpan</button>
                         <button type="button" class="icon-btn icon-btn-sm" id="closeCanvasFileBtn" aria-label="Tutup editor file" title="Tutup file">
                           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -408,11 +489,15 @@
                       </div>
                     </div>
                     <div class="canvas-body" id="canvasBody"></div>
+                    <div class="editor-foot mono">
+                      <span id="canvasFileMeta">0 baris</span>
+                      <span id="canvasCursorPos">Baris 1, Kol 1</span>
+                    </div>
                   </div>
                 </div>
               </div>
 
-              <!-- Inspector Tab 2: Changes (Diff & Rollback Queue) -->
+              <!-- Inspector Tab 2: Changes (Diff & Rollback Workbench) -->
               <div class="inspector-panel" id="inspectorTabChanges" role="tabpanel" aria-labelledby="tabBtnChanges" hidden>
                 <div class="inspector-toolbar">
                   <div class="filter-chip-group" id="changesFilterGroup" role="group" aria-label="Filter status perubahan">
@@ -420,15 +505,23 @@
                     <button type="button" class="filter-chip" data-changes-filter="pending" aria-pressed="false">Menunggu</button>
                     <button type="button" class="filter-chip" data-changes-filter="applied" aria-pressed="false">Diterapkan</button>
                   </div>
+                  <button type="button" class="btn btn-ghost btn-xs" id="toggleExpandDiffsBtn" title="Buka atau ciutkan semua kartu diff yang sudah diterapkan">Buka Semua</button>
                 </div>
+                <div class="inspector-summary-bar mono" id="changesSummaryBar" hidden></div>
                 <div class="inspector-scroll-body" id="canvasProposals"></div>
               </div>
 
-              <!-- Inspector Tab 3: Terminal -->
+              <!-- Inspector Tab 3: Terminal Console -->
               <div class="inspector-panel" id="inspectorTabTerminal" role="tabpanel" aria-labelledby="tabBtnTerminal" hidden>
                 <div class="inspector-toolbar">
-                  <span class="muted-text" style="font-size: 12px;">Konsol perintah shell pada sesi aktif</span>
+                  <div class="filter-chip-group" id="terminalFilterGroup" role="group" aria-label="Filter status perintah terminal">
+                    <button type="button" class="filter-chip active" data-terminal-filter="all" aria-pressed="true">Semua</button>
+                    <button type="button" class="filter-chip" data-terminal-filter="pending" aria-pressed="false">Menunggu</button>
+                    <button type="button" class="filter-chip" data-terminal-filter="done" aria-pressed="false">Selesai</button>
+                    <button type="button" class="filter-chip" data-terminal-filter="error" aria-pressed="false">Gagal</button>
+                  </div>
                 </div>
+                <div class="inspector-summary-bar mono" id="terminalSummaryBar" hidden></div>
                 <div class="inspector-scroll-body" id="inspectorTerminalList"></div>
               </div>
             </aside>

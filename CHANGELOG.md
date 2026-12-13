@@ -1,5 +1,26 @@
 # Changelog Nori AI
 
+## v1.0.3
+
+Rilis peningkatan besar untuk ketahanan inferensi anti-stop, Auto-Compact konteks otomatis, palet studio selaras maskot, animasi pembukaan 2-tahap, serta perombakan penuh panel Sesi Chat kiri dan Inspector kanan ke level Expressive Studio.
+
+### Ketahanan Inferensi & Stabilitas Agent (Prioritas Kritis & Tinggi)
+- **Pengamanan koneksi SSE (`src/server.js`):** Mengganti `req.on('close')` menjadi `res.on('close')`, menonaktifkan batas default 5 menit (`server.requestTimeout = 0` & `res.setTimeout(0)`), menambahkan heartbeat `: ping` tiap 15 detik, dan mengubah error pre-stream menjadi event `error` SSE.
+- **Stall watchdog & retry transien (`src/agent.js`):** Mengganti `fetch` completion dengan `postCompletionStream` (`node:http`/`node:https`) berbatas prefill 10 menit, stall watchdog per-chunk 90 detik, serta 1x retry otomatis untuk HTTP `429/502/503/504` dan socket reset sebelum token pertama keluar.
+- **Simpan progres parsial + tombol 1-klik `Lanjutkan`:** Ketika error atau tombol `Hentikan` terjadi di ronde tengah, teks, penalaran, dan `toolEvents` tetap disimpan ke SQLite (`metrics.interrupted = true`) dan ditampilkan dengan banner status serta tombol `Lanjutkan`.
+- **Estimasi token skema tool & recovery HTTP 400 `n_ctx`:** Menambahkan `estimateToolsTokens()` untuk menghitung 10 definisi tool dengan divisor `3.0` karakter/token; jika tetap mentok HTTP 400 `context size`, agent memangkas konteks ke 60% budget dan mengulang 1x.
+- **Auto-Compact otomatis (`>= 80%` CTX):** Meringkas percakapan lama secara otomatis sebelum konteks penuh (dengan timestamp kronologis di `src/db.js`) tanpa mengganggu riwayat `Undo`.
+- **Auto-continue `finish_reason=length` & fallback XML `<tool_call>`:** Menyambung 1x otomatis saat jawaban normal terpotong batas output dan mem-parse `<tool_call>` XML mentah (format Qwen3 & JSON-in-XML) di ronde 0-22 agar tugas tidak berhenti di tengah jalan.
+- **Pemulihan loop `<think>` & toleransi blok kode:** Mengulang 1x dengan `enableThinking: false` bila repetisi terjadi hanya di `<think>`, dan melonggarkan ambang deteksi loop di dalam blok kode ```` ``` ````.
+- **Hardening `llama-server.exe` (`src/runtime.js`):** Mengunci `-np 1`, menambahkan cek port bentrok sebelum spawn, terminasi proses tree via `taskkill /T /F` di Windows, dan diagnostik crash VRAM/CUDA OOM langsung dari log.
+
+### UI/UX Expressive Studio & Desktop Launcher
+- **Palet selaras maskot (WCAG AA):** Memperbarui Dark Mode ke Warm Ash-Charcoal & Muted Rosewood (`#171516` / `#E6DFDD` / `#C98B88`) dan Light Mode ke Warm Porcelain (`#F7F4F2` / `#221B1C` / `#8A3F43`), seluruh kontras diverifikasi di `DESIGN.md`.
+- **Perombakan Panel Kiri (Daftar Sesi Chat):** Memperbaiki ketidakcocokan class CSS, mengelompokkan sesi menurut waktu (`Hari Ini`, `Kemarin`, `7 Hari Terakhir`, `Lebih Lama`), menampilkan tag folder proyek & jumlah pesan, ubah judul inline, kotak pencarian studio, serta efek spotlight, ripple, stagger masuk, dan penanda aktif pegas.
+- **Perombakan Panel Kanan (`Files` / `Changes` / `Terminal`):** Pohon folder lipat-buka, pencarian inline + hitungan cocok, badge `P`/`M`, tombol `@` cepat, `Fokus Editor`, footer breadcrumb + posisi kursor `Baris X, Kol Y`, ringkasan `+ / -` dengan kartu `<details>` & `Undo` inline di `Changes`, serta filter status di `Terminal`.
+- **Animasi pembukaan 2-tahap:** Splash screen native WPF (`desktop/MainWindow.xaml*`) tersinkron dengan curtain web dan masuk bertahap 4 zona studio.
+- **Pengujian:** Menambahkan 4 tes regresi baru (total 25/25 tes lulus).
+
 ## v1.0.2
 
 Rilis peningkatan ketahanan anti-loop untuk model lokal 4B serta diff presisi untuk file berukuran besar.

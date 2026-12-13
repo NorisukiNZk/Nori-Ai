@@ -9,36 +9,125 @@
         MinWidth="820"
         MinHeight="580"
         WindowStartupLocation="CenterScreen"
-        Background="#161719">
+        Background="#171516">
     <Grid>
         <wv2:WebView2 x:Name="WebView" Visibility="Collapsed" />
 
-        <Border x:Name="StatusOverlay" Background="#161719" Padding="32">
-            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="520">
-                <TextBlock x:Name="StatusTitle"
-                           Text="Memulai Nori AI..."
-                           FontFamily="Segoe UI"
-                           FontSize="20"
-                           FontWeight="SemiBold"
-                           Foreground="#DFDFE3" />
-                <TextBlock x:Name="StatusDetail"
-                           Margin="0,8,0,0"
-                           Text="Menyiapkan server lokal dan antarmuka WebView2."
-                           FontFamily="Segoe UI"
-                           FontSize="14"
-                           Foreground="#8E939E"
-                           TextWrapping="Wrap" />
-                <Button x:Name="CloseOnErrorButton"
-                        Content="Tutup Aplikasi"
-                        Visibility="Collapsed"
-                        Margin="0,18,0,0"
-                        Padding="16,9"
-                        HorizontalAlignment="Left"
-                        Background="#285948"
-                        Foreground="#F4F6F5"
-                        BorderThickness="0"
-                        Click="OnCloseClicked" />
-            </StackPanel>
+        <Border x:Name="StatusOverlay" Background="#171516" Padding="32" RenderTransformOrigin="0.5,0.5">
+            <Border.RenderTransform>
+                <ScaleTransform x:Name="OverlayScale" ScaleX="1" ScaleY="1" />
+            </Border.RenderTransform>
+            <Grid>
+                <Border VerticalAlignment="Top" Height="220" IsHitTestVisible="False">
+                    <Border.Background>
+                        <RadialGradientBrush Center="0.5,0" GradientOrigin="0.5,0" RadiusX="0.65" RadiusY="0.95">
+                            <GradientStop Color="#26B47270" Offset="0" />
+                            <GradientStop Color="#00171516" Offset="1" />
+                        </RadialGradientBrush>
+                    </Border.Background>
+                </Border>
+
+                <StackPanel x:Name="SplashCard"
+                            VerticalAlignment="Center"
+                            HorizontalAlignment="Center"
+                            MaxWidth="420"
+                            Opacity="0"
+                            RenderTransformOrigin="0.5,0.5">
+                    <StackPanel.RenderTransform>
+                        <TransformGroup>
+                            <ScaleTransform x:Name="SplashScale" ScaleX="0.92" ScaleY="0.92" />
+                            <TranslateTransform x:Name="SplashShift" Y="12" />
+                        </TransformGroup>
+                    </StackPanel.RenderTransform>
+
+                    <Border Width="76"
+                            Height="76"
+                            CornerRadius="20"
+                            BorderBrush="#52363A"
+                            BorderThickness="1.5"
+                            Background="#211E20"
+                            HorizontalAlignment="Center"
+                            Padding="3">
+                        <Border CornerRadius="16" ClipToBounds="True">
+                            <Image Source="pack://application:,,,/nori-icon.png"
+                                   Stretch="UniformToFill"
+                                   RenderOptions.BitmapScalingMode="HighQuality" />
+                        </Border>
+                    </Border>
+
+                    <TextBlock Text="Nori AI"
+                               Margin="0,16,0,0"
+                               HorizontalAlignment="Center"
+                               FontFamily="Segoe UI"
+                               FontSize="22"
+                               FontWeight="SemiBold"
+                               Foreground="#E6DFDD" />
+
+                    <TextBlock Text="AGENTIC STUDIO"
+                               Margin="0,3,0,0"
+                               HorizontalAlignment="Center"
+                               FontFamily="Consolas"
+                               FontSize="10.5"
+                               FontWeight="SemiBold"
+                               Foreground="#C98B88" />
+
+                    <Border x:Name="SplashProgressTrack"
+                            Width="192"
+                            Height="3"
+                            Margin="0,20,0,0"
+                            CornerRadius="2"
+                            Background="#2D282A"
+                            ClipToBounds="True"
+                            HorizontalAlignment="Center">
+                        <Border x:Name="SplashProgressBar"
+                                Width="74"
+                                Height="3"
+                                CornerRadius="2"
+                                HorizontalAlignment="Left">
+                            <Border.Background>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                    <GradientStop Color="#00C98B88" Offset="0" />
+                                    <GradientStop Color="#E2B4B0" Offset="0.5" />
+                                    <GradientStop Color="#00C98B88" Offset="1" />
+                                </LinearGradientBrush>
+                            </Border.Background>
+                            <Border.RenderTransform>
+                                <TranslateTransform x:Name="SplashBarTransform" X="-74" />
+                            </Border.RenderTransform>
+                        </Border>
+                    </Border>
+
+                    <TextBlock x:Name="StatusTitle"
+                               Margin="0,14,0,0"
+                               HorizontalAlignment="Center"
+                               Text="Menyiapkan server lokal..."
+                               FontFamily="Segoe UI"
+                               FontSize="13.5"
+                               FontWeight="Medium"
+                               Foreground="#C1B8B6" />
+
+                    <TextBlock x:Name="StatusDetail"
+                               Margin="0,4,0,0"
+                               HorizontalAlignment="Center"
+                               TextAlignment="Center"
+                               Text="Menghubungkan mesin agent dan ruang kerja."
+                               FontFamily="Segoe UI"
+                               FontSize="12"
+                               Foreground="#968D8B"
+                               TextWrapping="Wrap" />
+
+                    <Button x:Name="CloseOnErrorButton"
+                            Content="Tutup Aplikasi"
+                            Visibility="Collapsed"
+                            Margin="0,18,0,0"
+                            Padding="18,9"
+                            HorizontalAlignment="Center"
+                            Background="#7D3D41"
+                            Foreground="#F7F1F0"
+                            BorderThickness="0"
+                            Click="OnCloseClicked" />
+                </StackPanel>
+            </Grid>
         </Border>
     </Grid>
 </Window>

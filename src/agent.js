@@ -1,3 +1,5 @@
+import http from 'node:http';
+import https from 'node:https';
 import {
   getOpenAiToolDefinitions,
   listWorkspaceTree,
@@ -78,7 +80,7 @@ export function estimateContextUsage(messages, ctxSize = 8192) {
   for (const m of messages) {
     chars += (m.content || '').length + (m.thinking || '').length * 0.25 + 40;
   }
-  const estimatedTokens = Math.ceil(chars / 3.8);
+  const estimatedTokens = Math.ceil(chars / 3.2);
   const pct = ctxSize > 0 ? Math.min(100, Math.round((estimatedTokens / ctxSize) * 1000) / 10) : 0;
   return { estimatedTokens, ctxSize, percent: pct };
 }
@@ -89,7 +91,13 @@ export function deriveChatTitle(text) {
   return clean.length > 52 ? `${clean.slice(0, 49)}...` : clean;
 }
 
-export function estimateApiMessagesTokens(apiMessages) {
+export function estimateToolsTokens(tools = []) {
+  if (!Array.isArray(tools) || tools.length === 0) return 0;
+  // Tool JSON schemas + Jinja prompt framing tokenize densely (~2.8 chars/token)
+  return Math.ceil(JSON.stringify(tools).length / 2.8) + 96;
+}
+
+export function estimateApiMessagesTokens(apiMessages, tools = []) {
   let chars = 0;
   for (const m of apiMessages) {
     if (typeof m.content === 'string') {
@@ -105,23 +113,29 @@ export function estimateApiMessagesTokens(apiMessages) {
     }
     chars += 48;
   }
-  return Math.ceil(chars / 3.8);
+  // Use conservative 3.0 chars/token for code, JSON diffs, and Indonesian prompts
+  return Math.ceil(chars / 3.0) + estimateToolsTokens(tools);
 }
 
 export function detectRepetitionLoop(text) {
   const raw = String(text || '');
   if (raw.length < 140) return false;
   const tail = raw.slice(-2000);
+  // Tolerate legitimate repetitive lines inside fenced code blocks (e.g. XAML, switch cases, fixtures)
+  const inCodeFence = ((raw.match(/^```/gm) || []).length % 2) === 1;
+  const blockRepeatLimit = inCodeFence ? 6 : 4;
+  const consecLineLimit = inCodeFence ? 7 : 4;
+  const freqLineLimit = inCodeFence ? 8 : 5;
 
-  // 1. Fast O(1) contiguous repeating block detector (28..420 chars repeated 4x back-to-back)
+  // 1. Fast O(1) contiguous repeating block detector (28..420 chars repeated back-to-back)
   const anchor = tail.slice(-28);
   if (anchor.trim().length >= 20) {
     const prev = tail.lastIndexOf(anchor, tail.length - 29);
     if (prev !== -1) {
       const period = tail.length - 28 - prev;
-      if (period >= 28 && period <= 420 && tail.length >= period * 4) {
+      if (period >= 28 && period <= 420 && tail.length >= period * blockRepeatLimit) {
         const unit = tail.slice(-period);
-        if (tail.endsWith(unit.repeat(4))) return true;
+        if (tail.endsWith(unit.repeat(blockRepeatLimit))) return true;
       }
     }
   }
@@ -131,19 +145,19 @@ export function detectRepetitionLoop(text) {
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l.length >= 24);
-  if (nonEmpty.length >= 4) {
+  if (nonEmpty.length >= consecLineLimit) {
     const last = nonEmpty[nonEmpty.length - 1];
     let run = 1;
     for (let i = nonEmpty.length - 2; i >= 0 && nonEmpty[i] === last; i--) {
       run++;
-      if (run >= 4) return true;
+      if (run >= consecLineLimit) return true;
     }
-    const recent = nonEmpty.slice(-10);
+    const recent = nonEmpty.slice(-12);
     const freq = new Map();
     for (const line of recent) {
       if (line.length < 28) continue;
       const count = (freq.get(line) || 0) + 1;
-      if (count >= 5) return true;
+      if (count >= freqLineLimit) return true;
       freq.set(line, count);
     }
   }
@@ -239,10 +253,87 @@ export function sanitizeToolCallArgs(rawArgs) {
   return { valid: false, args: null, safeJson: JSON.stringify(safePayload), hintPath };
 }
 
-export function trimApiMessagesForContext(apiMessages, { ctxSize = 8192, maxTokens = 4096 } = {}) {
+const NUMERIC_TOOL_PARAMS = new Set(['start_line', 'end_line', 'timeout_sec']);
+const BOOLEAN_TOOL_PARAMS = new Set(['replace_all']);
+
+export function extractFallbackXmlToolCalls(text, allowedNames = null) {
+  const raw = String(text || '');
+  if (!/<tool_call>/i.test(raw)) {
+    return { toolCalls: [], cleanedContent: raw, hasMalformedTag: false };
+  }
+  const allowSet = allowedNames ? new Set(allowedNames) : null;
+  const toolCalls = [];
+  let idx = 0;
+
+  const cleaned = raw.replace(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi, (fullMatch, inner) => {
+    const body = String(inner || '').trim();
+    let fnName = '';
+    let argsObj = null;
+
+    // Qwen3 XML syntax: <function=read_file><parameter=path>...</parameter></function>
+    const fnMatch = body.match(/<function=([a-zA-Z0-9_.-]+)>([\s\S]*?)<\/function>/i);
+    if (fnMatch) {
+      fnName = fnMatch[1].trim();
+      argsObj = {};
+      const paramRe = /<parameter=([a-zA-Z0-9_.-]+)>([\s\S]*?)<\/parameter>/gi;
+      let pm;
+      while ((pm = paramRe.exec(fnMatch[2])) !== null) {
+        const key = pm[1].trim();
+        let val = pm[2].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+        const trimmed = val.trim();
+        if (NUMERIC_TOOL_PARAMS.has(key) && /^-?\d+$/.test(trimmed)) {
+          val = Number(trimmed);
+        } else if (BOOLEAN_TOOL_PARAMS.has(key) && /^(true|false)$/i.test(trimmed)) {
+          val = trimmed.toLowerCase() === 'true';
+        } else if (key !== 'content' && key !== 'target' && key !== 'replacement') {
+          val = trimmed;
+        }
+        argsObj[key] = val;
+      }
+    } else if (body.startsWith('{')) {
+      // JSON-in-XML syntax: {"name": "...", "arguments": {...}}
+      try {
+        const parsed = JSON.parse(body);
+        if (parsed && typeof parsed.name === 'string' && parsed.arguments && typeof parsed.arguments === 'object') {
+          fnName = parsed.name.trim();
+          argsObj = parsed.arguments;
+        }
+      } catch {}
+    }
+
+    if (!fnName || !argsObj || (allowSet && !allowSet.has(fnName))) {
+      return fullMatch;
+    }
+
+    toolCalls.push({
+      id: `xml_call_${idx++}_${Date.now()}`,
+      type: 'function',
+      function: {
+        name: fnName,
+        arguments: JSON.stringify(argsObj)
+      }
+    });
+    return '';
+  });
+
+  const hasMalformedTag = toolCalls.length === 0 && /<tool_call>/i.test(cleaned);
+  return {
+    toolCalls,
+    cleanedContent: cleaned.replace(/\n{3,}/g, '\n\n').trim(),
+    hasMalformedTag
+  };
+}
+
+export function trimApiMessagesForContext(
+  apiMessages,
+  { ctxSize = 8192, maxTokens = 4096, tools = [], safetyFactor = 1 } = {}
+) {
   const safeCtx = Math.max(2048, Number(ctxSize) || 8192);
+  const toolsOverhead = estimateToolsTokens(tools);
   const reserve = Math.min(Number(maxTokens) || 4096, Math.floor(safeCtx * 0.45));
-  const budget = Math.max(1200, safeCtx - reserve - 256);
+  const baseBudget = Math.max(800, safeCtx - reserve - toolsOverhead - 256);
+  const factor = Math.max(0.4, Math.min(1, Number(safetyFactor) || 1));
+  const budget = Math.max(350, Math.floor(baseBudget * factor));
 
   // Clone messages and guarantee every assistant tool_call carries valid JSON for strict Jinja parsers (llama-server)
   let sanitizedAny = false;
@@ -328,13 +419,14 @@ export function trimApiMessagesForContext(apiMessages, { ctxSize = 8192, maxToke
     }
   }
 
-  // Final cap on any remaining oversized tool result
+  // Final cap on any remaining oversized tool result (tighter when recovering from context overflow)
+  const finalToolCap = factor < 0.85 ? 520 : 1200;
   for (let i = 0; i < msgs.length; i++) {
     if (estimateApiMessagesTokens(msgs) <= budget) break;
     if (msgs[i].role === 'tool') {
       const raw = String(msgs[i].content || '');
-      if (raw.length > 1400) {
-        msgs[i].content = `${raw.slice(0, 1200)}\n...[Output dipotong otomatis agar muat di batas konteks]...`;
+      if (raw.length > finalToolCap + 200) {
+        msgs[i].content = `${raw.slice(0, finalToolCap)}\n...[Output dipotong otomatis agar muat di batas konteks]...`;
       }
     }
   }
@@ -411,12 +503,186 @@ function formatMessageForApi(msg, allowImages) {
   return { role: msg.role, content: textBody };
 }
 
+const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_CHUNK_IDLE_TIMEOUT_MS = 90 * 1000;
+
+function createAbortError(message = 'Aborted') {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function isContextOverflowError(err) {
+  return (
+    err?.statusCode === 400 &&
+    /context size|n_ctx|exceeds|too many tokens|maximum context/i.test(
+      `${err.message || ''} ${err.responseBody || ''}`
+    )
+  );
+}
+
+function isTransientStreamError(err) {
+  if (!err || err.name === 'AbortError') return false;
+  if ([429, 502, 503, 504].includes(err.statusCode)) return true;
+  if (
+    ['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNREFUSED', 'ERR_STREAM_PREMATURE_CLOSE', 'STREAM_STALL'].includes(
+      err.code
+    )
+  ) {
+    return true;
+  }
+  return /socket hang up|terminated|fetch failed|premature close/i.test(String(err.message || ''));
+}
+
+export function formatRuntimeCrashDiagnostic(err, target, runtime) {
+  if (err?.name === 'AbortError') return 'Generasi dihentikan oleh pengguna.';
+  if (target?.provider === 'llama-server' && !err?.statusCode && typeof runtime?.getStatus === 'function') {
+    const status = runtime.getStatus();
+    if (status && (status.state === 'error' || status.state === 'stopped')) {
+      const logTail = Array.isArray(status.logs) ? status.logs.slice(-20).join('\n') : '';
+      if (/out of memory|cudamalloc|failed to allocate|alloc_tensor|vram|ggml_assert/i.test(logTail)) {
+        return 'llama-server berhenti mendadak karena VRAM/memori GPU tidak cukup. Turunkan Context Size (misal ke 8192) atau kurangi GPU Layers di menu Runtime & GPU, lalu nyalakan ulang model.';
+      }
+      return `llama-server berhenti mendadak di tengah generasi (${status.lastError || 'proses keluar'}). Periksa log di menu Runtime & GPU lalu nyalakan ulang model.`;
+    }
+  }
+  return err?.message || 'Terjadi kesalahan saat memanggil model.';
+}
+
+function postCompletionStream(urlStr, { headers, bodyStr, signal, firstByteTimeoutMs, chunkIdleTimeoutMs }) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(createAbortError());
+    const url = new URL(urlStr);
+    const transport = url.protocol === 'https:' ? https : http;
+    const payloadBuf = Buffer.from(bodyStr, 'utf8');
+
+    let settled = false;
+    let firstByteTimer = null;
+    let chunkIdleTimer = null;
+    let abortReason = null;
+    let activeRes = null;
+
+    const clearTimers = () => {
+      if (firstByteTimer) {
+        clearTimeout(firstByteTimer);
+        firstByteTimer = null;
+      }
+      if (chunkIdleTimer) {
+        clearTimeout(chunkIdleTimer);
+        chunkIdleTimer = null;
+      }
+    };
+
+    const req = transport.request(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port || (url.protocol === 'https:' ? 443 : 80),
+        path: `${url.pathname}${url.search}`,
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Length': payloadBuf.length,
+          'Accept-Encoding': 'identity'
+        }
+      },
+      (res) => {
+        if (firstByteTimer) {
+          clearTimeout(firstByteTimer);
+          firstByteTimer = null;
+        }
+        if (settled) {
+          res.resume();
+          return;
+        }
+        settled = true;
+        activeRes = res;
+
+        const armIdleTimer = () => {
+          if (chunkIdleTimer) clearTimeout(chunkIdleTimer);
+          if (!(chunkIdleTimeoutMs > 0)) return;
+          chunkIdleTimer = setTimeout(() => {
+            const sec = Math.max(1, Math.round(chunkIdleTimeoutMs / 1000));
+            abortReason = Object.assign(
+              new Error(`Stream model macet (tidak ada token baru selama ${sec} detik).`),
+              { code: 'STREAM_STALL', retryable: true }
+            );
+            res.destroy(abortReason);
+            req.destroy();
+          }, chunkIdleTimeoutMs);
+          chunkIdleTimer.unref?.();
+        };
+
+        armIdleTimer();
+        res.on('end', clearTimers);
+        res.on('close', clearTimers);
+        res.on('error', clearTimers);
+
+        resolve({
+          res,
+          resetIdleTimer: armIdleTimer,
+          getAbortReason: () => abortReason,
+          cleanup: () => {
+            clearTimers();
+            signal?.removeEventListener('abort', onAbort);
+            if (!res.destroyed) res.destroy();
+            if (!req.destroyed) req.destroy();
+          }
+        });
+      }
+    );
+
+    const onAbort = () => {
+      clearTimers();
+      abortReason = createAbortError();
+      if (activeRes && !activeRes.destroyed) activeRes.destroy(abortReason);
+      req.destroy();
+      if (!settled) {
+        settled = true;
+        reject(abortReason);
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    if (firstByteTimeoutMs > 0) {
+      firstByteTimer = setTimeout(() => {
+        const sec = Math.max(1, Math.round(firstByteTimeoutMs / 1000));
+        abortReason = Object.assign(
+          new Error(`Model tidak merespons setelah ${sec} detik (waktu tunggu prefill habis).`),
+          { code: 'FIRST_BYTE_TIMEOUT', retryable: false }
+        );
+        req.destroy();
+        if (!settled) {
+          settled = true;
+          signal?.removeEventListener('abort', onAbort);
+          reject(abortReason);
+        }
+      }, firstByteTimeoutMs);
+      firstByteTimer.unref?.();
+    }
+
+    req.on('error', (err) => {
+      clearTimers();
+      signal?.removeEventListener('abort', onAbort);
+      if (!settled) {
+        settled = true;
+        reject(abortReason || err);
+      }
+    });
+
+    req.write(payloadBuf);
+    req.end();
+  });
+}
+
 async function streamCompletionOnce({
   target,
   apiMessages,
   tools,
   enableThinking,
   signal,
+  firstByteTimeoutMs = DEFAULT_FIRST_BYTE_TIMEOUT_MS,
+  chunkIdleTimeoutMs = DEFAULT_CHUNK_IDLE_TIMEOUT_MS,
   onThinkingDelta,
   onContentDelta
 }) {
@@ -424,8 +690,8 @@ async function streamCompletionOnce({
   if (target.apiKey) headers.Authorization = `Bearer ${target.apiKey}`;
 
   const configuredMax = Math.max(256, Number(target.settings.maxTokens ?? 4096));
-  const promptEst = estimateApiMessagesTokens(apiMessages);
-  const ctxCap = Math.max(512, (Number(target.ctxSize) || 8192) - promptEst - 192);
+  const promptEst = estimateApiMessagesTokens(apiMessages, tools);
+  const ctxCap = Math.max(256, (Number(target.ctxSize) || 8192) - promptEst - 224);
   const effectiveMaxTokens = Math.min(configuredMax, ctxCap);
 
   const body = {
@@ -460,26 +726,38 @@ async function streamCompletionOnce({
   }
 
   const startMs = Date.now();
-  let res;
+  let stream;
   try {
-    res = await fetch(`${target.baseUrl}/chat/completions`, {
-      method: 'POST',
+    stream = await postCompletionStream(`${target.baseUrl}/chat/completions`, {
       headers,
-      body: JSON.stringify(body),
-      signal: localAbort.signal
+      bodyStr: JSON.stringify(body),
+      signal: localAbort.signal,
+      firstByteTimeoutMs,
+      chunkIdleTimeoutMs
     });
   } catch (err) {
     signal?.removeEventListener('abort', onParentAbort);
     throw err;
   }
 
-  if (!res.ok) {
+  const { res } = stream;
+  const statusCode = res.statusCode || 0;
+  if (statusCode < 200 || statusCode >= 300) {
+    let errText = '';
+    try {
+      for await (const chunk of res) {
+        errText += chunk.toString('utf8');
+        if (errText.length >= 4096) break;
+      }
+    } catch {}
+    stream.cleanup();
     signal?.removeEventListener('abort', onParentAbort);
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Model API error (HTTP ${res.status}): ${errText.slice(0, 260)}`);
+    throw Object.assign(new Error(`Model API error (HTTP ${statusCode}): ${errText.slice(0, 280)}`), {
+      statusCode,
+      responseBody: errText
+    });
   }
 
-  const reader = res.body.getReader();
   const decoder = new TextDecoder();
   const tagParser = createThinkTagParser();
 
@@ -491,115 +769,126 @@ async function streamCompletionOnce({
   let timings = null;
   let completionChunks = 0;
   let loopDetected = false;
+  let loopSource = null;
   let lastContentLoopCheck = 0;
   let lastThinkLoopCheck = 0;
   const toolCallsMap = new Map();
 
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+  const processSseLine = (rawLine) => {
+    if (!rawLine || !rawLine.startsWith('data:')) return;
+    const payload = rawLine.slice(5).trim();
+    if (payload === '[DONE]') return;
 
+    let parsed;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return;
+    }
+
+    if (parsed.error) {
+      const errMsg = parsed.error.message || JSON.stringify(parsed.error);
+      throw new Error(`Model API stream error: ${String(errMsg).slice(0, 260)}`);
+    }
+    if (parsed.usage) usage = parsed.usage;
+    if (parsed.timings) timings = parsed.timings;
+
+    const choice = parsed.choices?.[0];
+    if (!choice) return;
+    if (choice.finish_reason) finishReason = choice.finish_reason;
+
+    const delta = choice.delta || {};
+
+    if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
+      completionChunks++;
+      fullThinking += delta.reasoning_content;
+      onThinkingDelta(delta.reasoning_content);
+    }
+
+    if (typeof delta.content === 'string' && delta.content.length > 0) {
+      completionChunks++;
+      const split = tagParser.push(delta.content);
+      if (split.thinking) {
+        fullThinking += split.thinking;
+        onThinkingDelta(split.thinking);
+      }
+      if (split.content) {
+        fullContent += split.content;
+        onContentDelta(split.content);
+      }
+    }
+
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx = tc.index ?? 0;
+        if (!toolCallsMap.has(idx)) {
+          toolCallsMap.set(idx, {
+            id: tc.id || `call_${idx}_${Date.now()}`,
+            type: 'function',
+            function: { name: '', arguments: '' }
+          });
+        }
+        const entry = toolCallsMap.get(idx);
+        if (tc.id) entry.id = tc.id;
+        if (tc.function?.name) entry.function.name += tc.function.name;
+        if (tc.function?.arguments) entry.function.arguments += tc.function.arguments;
+      }
+    }
+
+    if (fullContent.length - lastContentLoopCheck >= 48 && detectRepetitionLoop(fullContent)) {
+      lastContentLoopCheck = fullContent.length;
+      loopDetected = true;
+      loopSource = 'content';
+      finishReason = 'repetition_loop';
+      localAbort.abort();
+      return;
+    }
+    if (fullContent.length - lastContentLoopCheck >= 48) {
+      lastContentLoopCheck = fullContent.length;
+    }
+
+    if (fullThinking.length - lastThinkLoopCheck >= 64 && detectRepetitionLoop(fullThinking)) {
+      lastThinkLoopCheck = fullThinking.length;
+      loopDetected = true;
+      loopSource = 'thinking';
+      finishReason = 'repetition_loop';
+      localAbort.abort();
+      return;
+    }
+    if (fullThinking.length - lastThinkLoopCheck >= 64) {
+      lastThinkLoopCheck = fullThinking.length;
+    }
+  };
+
+  try {
+    for await (const chunk of res) {
+      stream.resetIdleTimer();
+      buffer += decoder.decode(chunk, { stream: true });
       let nl;
       while ((nl = buffer.indexOf('\n')) !== -1) {
         const rawLine = buffer.slice(0, nl).trim();
         buffer = buffer.slice(nl + 1);
-        if (!rawLine || !rawLine.startsWith('data:')) continue;
-        const payload = rawLine.slice(5).trim();
-        if (payload === '[DONE]') continue;
-
-        let parsed;
-        try {
-          parsed = JSON.parse(payload);
-        } catch {
-          continue;
-        }
-
-        if (parsed.error) {
-          const errMsg = parsed.error.message || JSON.stringify(parsed.error);
-          throw new Error(`Model API stream error: ${String(errMsg).slice(0, 260)}`);
-        }
-        if (parsed.usage) usage = parsed.usage;
-        if (parsed.timings) timings = parsed.timings;
-
-        const choice = parsed.choices?.[0];
-        if (!choice) continue;
-        if (choice.finish_reason) finishReason = choice.finish_reason;
-
-        const delta = choice.delta || {};
-
-        if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
-          completionChunks++;
-          fullThinking += delta.reasoning_content;
-          onThinkingDelta(delta.reasoning_content);
-        }
-
-        if (typeof delta.content === 'string' && delta.content.length > 0) {
-          completionChunks++;
-          const split = tagParser.push(delta.content);
-          if (split.thinking) {
-            fullThinking += split.thinking;
-            onThinkingDelta(split.thinking);
-          }
-          if (split.content) {
-            fullContent += split.content;
-            onContentDelta(split.content);
-          }
-        }
-
-        if (Array.isArray(delta.tool_calls)) {
-          for (const tc of delta.tool_calls) {
-            const idx = tc.index ?? 0;
-            if (!toolCallsMap.has(idx)) {
-              toolCallsMap.set(idx, {
-                id: tc.id || `call_${idx}_${Date.now()}`,
-                type: 'function',
-                function: { name: '', arguments: '' }
-              });
-            }
-            const entry = toolCallsMap.get(idx);
-            if (tc.id) entry.id = tc.id;
-            if (tc.function?.name) entry.function.name += tc.function.name;
-            if (tc.function?.arguments) entry.function.arguments += tc.function.arguments;
-          }
-        }
-
-        if (
-          fullContent.length - lastContentLoopCheck >= 48 &&
-          detectRepetitionLoop(fullContent)
-        ) {
-          lastContentLoopCheck = fullContent.length;
-          loopDetected = true;
-          finishReason = 'repetition_loop';
-          localAbort.abort();
-          break;
-        }
-        if (fullContent.length - lastContentLoopCheck >= 48) {
-          lastContentLoopCheck = fullContent.length;
-        }
-
-        if (
-          fullThinking.length - lastThinkLoopCheck >= 64 &&
-          detectRepetitionLoop(fullThinking)
-        ) {
-          lastThinkLoopCheck = fullThinking.length;
-          loopDetected = true;
-          finishReason = 'repetition_loop';
-          localAbort.abort();
-          break;
-        }
-        if (fullThinking.length - lastThinkLoopCheck >= 64) {
-          lastThinkLoopCheck = fullThinking.length;
-        }
+        processSseLine(rawLine);
+        if (loopDetected) break;
       }
       if (loopDetected) break;
     }
+    if (!loopDetected) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const rawLine of buffer.split(/\r?\n/)) {
+          processSseLine(rawLine.trim());
+          if (loopDetected) break;
+        }
+      }
+    }
   } catch (err) {
-    if (!loopDetected) throw err;
+    if (!loopDetected) {
+      throw stream.getAbortReason() || err;
+    }
   } finally {
     signal?.removeEventListener('abort', onParentAbort);
-    reader.cancel().catch(() => {});
+    stream.cleanup();
   }
 
   const tail = tagParser.flush();
@@ -633,6 +922,7 @@ async function streamCompletionOnce({
     toolCalls,
     finishReason,
     loopDetected,
+    loopSource,
     effectiveMaxTokens,
     usage,
     tokensPerSec,
@@ -930,6 +1220,10 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
     agentMode = 'act',
     regenerate = false,
     maxRounds = 24,
+    autoCompactThreshold = 80,
+    firstByteTimeoutMs = DEFAULT_FIRST_BYTE_TIMEOUT_MS,
+    chunkIdleTimeoutMs = DEFAULT_CHUNK_IDLE_TIMEOUT_MS,
+    retryDelayMs = 800,
     sendEvent
   }) {
     const mode = agentMode === 'plan' ? 'plan' : 'act';
@@ -950,6 +1244,11 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
     const controller = new AbortController();
     activeStreams.set(chatId, controller);
 
+    const collectedToolEvents = [];
+    let totalThinking = '';
+    let totalContent = '';
+    let lastMetrics = {};
+
     try {
       if (regenerate) {
         db.deleteLastAssistantMessage(chatId);
@@ -959,6 +1258,29 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
           throw new Error('Pesan tidak boleh kosong.');
         }
         const existingMsgs = db.getMessages(chatId);
+        // Auto-compact older turns before context nears overflow (>= 80% CTX) to prevent 4B model degradation
+        const preUsage = estimateContextUsage(existingMsgs, target.ctxSize);
+        const alreadyFreshSummary = Boolean(existingMsgs[0]?.metrics?.compactedCount) && existingMsgs.length <= 4;
+        if (
+          autoCompactThreshold > 0 &&
+          existingMsgs.length >= 4 &&
+          !alreadyFreshSummary &&
+          preUsage.percent >= autoCompactThreshold
+        ) {
+          try {
+            sendEvent('compacting', { beforePercent: preUsage.percent });
+            const compacted = await compactChat(chatId, { signal: controller.signal });
+            sendEvent('chat_compacted', {
+              beforePercent: preUsage.percent,
+              contextUsage: compacted.contextUsage,
+              messages: compacted.messages
+            });
+          } catch (compactErr) {
+            if (compactErr?.name === 'AbortError') throw compactErr;
+            // Non-fatal: fall back cleanly to trimApiMessagesForContext
+          }
+        }
+
         const userMsg = db.addMessage({
           chatId,
           role: 'user',
@@ -999,17 +1321,15 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
         ...history.map((m) => formatMessageForApi(m, target.hasVision))
       ];
 
-      const collectedToolEvents = [];
-      let totalThinking = '';
-      let totalContent = '';
-      let lastMetrics = {};
-
       const MAX_ROUNDS = Math.max(2, Number(maxRounds) || 24);
       const READ_TOOLS = new Set(['read_file', 'list_files', 'search_files']);
       const seenReadCalls = new Set();
       const seenPendingEdits = new Set();
       let consecutiveLoopHits = 0;
       let forceWrapUp = false;
+      let lengthContinueCount = 0;
+      let xmlRecoveryCount = 0;
+      let isContinuationRound = false;
 
       for (let round = 0; round < MAX_ROUNDS; round++) {
         // Disable tools on the final round or after repeated identical calls so the model wraps up cleanly
@@ -1024,35 +1344,115 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
             : apiMessages;
         const guarded = trimApiMessagesForContext(roundInputMessages, {
           ctxSize: target.ctxSize,
-          maxTokens: target.settings.maxTokens
+          maxTokens: target.settings.maxTokens,
+          tools: roundTools
         });
+
         let finalRoundBuf = '';
         let roundEmittedContent = false;
-        const result = await streamCompletionOnce({
-          target,
-          apiMessages: guarded.messages,
-          tools: roundTools,
-          enableThinking,
-          signal: controller.signal,
-          onThinkingDelta(delta) {
-            totalThinking += delta;
-            sendEvent('thinking', { delta });
-          },
-          onContentDelta(delta) {
-            if (isFinalRound && round > 0 && tools.length > 0) {
-              finalRoundBuf += delta;
-              return;
+        const continuingMidSentence = isContinuationRound;
+        isContinuationRound = false;
+        const roundContentStart = totalContent.length;
+
+        const runAttempt = async (attemptMsgs, attemptThinking, onFirstEmit) => {
+          const markEmit = () => onFirstEmit();
+          return streamCompletionOnce({
+            target,
+            apiMessages: attemptMsgs,
+            tools: roundTools,
+            enableThinking: attemptThinking,
+            signal: controller.signal,
+            firstByteTimeoutMs,
+            chunkIdleTimeoutMs,
+            onThinkingDelta(delta) {
+              if (delta) markEmit();
+              totalThinking += delta;
+              sendEvent('thinking', { delta });
+            },
+            onContentDelta(delta) {
+              if (delta) markEmit();
+              if (isFinalRound && round > 0 && tools.length > 0) {
+                finalRoundBuf += delta;
+                return;
+              }
+              if (
+                !continuingMidSentence &&
+                !roundEmittedContent &&
+                delta &&
+                totalContent.length > 0 &&
+                !totalContent.endsWith('\n\n')
+              ) {
+                const sep = totalContent.endsWith('\n') ? '\n' : '\n\n';
+                totalContent += sep;
+                sendEvent('content', { delta: sep });
+              }
+              if (delta) roundEmittedContent = true;
+              totalContent += delta;
+              sendEvent('content', { delta });
             }
-            if (!roundEmittedContent && delta && totalContent.length > 0 && !totalContent.endsWith('\n\n')) {
-              const sep = totalContent.endsWith('\n') ? '\n' : '\n\n';
-              totalContent += sep;
-              sendEvent('content', { delta: sep });
+          });
+        };
+
+        let result;
+        let retriedTransient = false;
+        let retriedCtxOverflow = false;
+        let retriedThinkLoop = false;
+        let activeMsgs = guarded.messages;
+        let activeThinking = Boolean(enableThinking);
+
+        while (true) {
+          let attemptEmitted = false;
+          try {
+            result = await runAttempt(activeMsgs, activeThinking, () => {
+              attemptEmitted = true;
+            });
+
+            // If a repetition loop happened solely inside <think> with no answer/tool yet, retry once without thinking
+            if (
+              result.loopDetected &&
+              result.loopSource === 'thinking' &&
+              !result.content.trim() &&
+              !result.toolCalls.length &&
+              activeThinking &&
+              !retriedThinkLoop &&
+              !controller.signal.aborted
+            ) {
+              retriedThinkLoop = true;
+              activeThinking = false;
+              totalThinking = collapseRepeatedText(totalThinking);
+              continue;
             }
-            if (delta) roundEmittedContent = true;
-            totalContent += delta;
-            sendEvent('content', { delta });
+            break;
+          } catch (roundErr) {
+            if (controller.signal.aborted || roundErr?.name === 'AbortError') {
+              throw roundErr;
+            }
+            if (!attemptEmitted && !retriedCtxOverflow && isContextOverflowError(roundErr)) {
+              retriedCtxOverflow = true;
+              const tighter = trimApiMessagesForContext(roundInputMessages, {
+                ctxSize: target.ctxSize,
+                maxTokens: target.settings.maxTokens,
+                tools: roundTools,
+                safetyFactor: 0.6
+              });
+              activeMsgs = tighter.messages;
+              continue;
+            }
+            const rtDead =
+              target.provider === 'llama-server' &&
+              typeof runtime.getStatus === 'function' &&
+              ['error', 'stopped'].includes(runtime.getStatus()?.state);
+            if (!attemptEmitted && !retriedTransient && !rtDead && isTransientStreamError(roundErr)) {
+              retriedTransient = true;
+              if (retryDelayMs > 0) {
+                await new Promise((r) => setTimeout(r, retryDelayMs));
+              }
+              if (controller.signal.aborted) throw createAbortError();
+              continue;
+            }
+            throw roundErr;
           }
-        });
+        }
 
         if (isFinalRound && round > 0 && tools.length > 0) {
           let cleanedFinal = finalRoundBuf
@@ -1077,7 +1477,8 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
           promptTokens: result.usage?.prompt_tokens ?? null,
           completionTokens: result.usage?.completion_tokens ?? null,
           model: target.model,
-          elapsedMs: result.elapsedMs
+          elapsedMs: result.elapsedMs,
+          truncatedByLength: false
         };
 
         if (result.loopDetected) {
@@ -1090,7 +1491,67 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
           break;
         }
 
-        if (!result.toolCalls.length || isFinalRound) {
+        // Recover XML <tool_call> tags emitted as plain text when llama-server --jinja misses slightly off-spec output
+        if (
+          !isFinalRound &&
+          roundTools.length > 0 &&
+          !result.toolCalls.length &&
+          /<tool_call>/i.test(result.content)
+        ) {
+          const xmlFallback = extractFallbackXmlToolCalls(
+            result.content,
+            roundTools.map((t) => t.function.name)
+          );
+          if (xmlFallback.toolCalls.length > 0) {
+            result.toolCalls = xmlFallback.toolCalls;
+            result.content = xmlFallback.cleanedContent;
+            const prefix = totalContent.slice(0, roundContentStart);
+            const sep = prefix && xmlFallback.cleanedContent && !prefix.endsWith('\n\n') ? '\n\n' : '';
+            totalContent = `${prefix}${sep}${xmlFallback.cleanedContent}`;
+          } else if (xmlFallback.hasMalformedTag && xmlRecoveryCount < 1 && round < MAX_ROUNDS - 1) {
+            xmlRecoveryCount++;
+            const stripped = result.content.replace(/<tool_call>[\s\S]*$/gi, '').trim();
+            const prefix = totalContent.slice(0, roundContentStart);
+            totalContent = stripped ? `${prefix}${prefix ? '\n\n' : ''}${stripped}` : prefix;
+            apiMessages.push(
+              { role: 'assistant', content: stripped || '[Tag tool_call tidak lengkap]' },
+              {
+                role: 'system',
+                content:
+                  'Panggilan tool sebelumnya tidak lengkap atau tidak terbaca parser. Panggil tool yang dibutuhkan dengan format argumen yang ringkas dan valid tanpa menulis tag <tool_call> terpotong.'
+              }
+            );
+            continue;
+          }
+        }
+
+        if (!result.toolCalls.length) {
+          if (result.finishReason === 'length') {
+            if (
+              !isFinalRound &&
+              round < MAX_ROUNDS - 1 &&
+              lengthContinueCount < 1 &&
+              result.effectiveMaxTokens >= 512 &&
+              result.content.trim().length > 0
+            ) {
+              lengthContinueCount++;
+              isContinuationRound = true;
+              apiMessages.push(
+                { role: 'assistant', content: result.content },
+                {
+                  role: 'user',
+                  content:
+                    'Lanjutkan persis dari karakter terakhir jawabanmu yang terpotong tanpa mengulang bagian yang sudah ditulis.'
+                }
+              );
+              continue;
+            }
+            lastMetrics.truncatedByLength = true;
+          }
+          break;
+        }
+
+        if (isFinalRound) {
           break;
         }
 
@@ -1261,17 +1722,60 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
       const contextUsage = estimateContextUsage(updatedMsgs, target.ctxSize);
       sendEvent('done', { message: assistantMsg, contextUsage });
     } catch (err) {
-      if (err.name === 'AbortError') {
-        sendEvent('aborted', { message: 'Generasi dihentikan oleh pengguna.' });
+      const isAbort = err?.name === 'AbortError' || controller.signal.aborted;
+      const displayErr = formatRuntimeCrashDiagnostic(err, target, runtime);
+      const hasPartialProgress =
+        totalContent.trim().length > 0 || totalThinking.trim().length > 0 || collectedToolEvents.length > 0;
+
+      let partialMessage = null;
+      let contextUsage = null;
+      if (hasPartialProgress) {
+        for (const te of collectedToolEvents) {
+          if (te.status === 'running') {
+            te.status = 'error';
+            te.detail = isAbort ? 'Dihentikan pengguna' : 'Terhenti karena gangguan';
+          }
+        }
+        try {
+          partialMessage = db.addMessage({
+            chatId,
+            role: 'assistant',
+            content: collapseRepeatedText(totalContent).trim(),
+            thinking: collapseRepeatedText(totalThinking).trim(),
+            toolEvents: collectedToolEvents,
+            metrics: {
+              ...lastMetrics,
+              agentMode: mode,
+              interrupted: true,
+              interruptType: isAbort ? 'aborted' : 'error',
+              interruptReason: isAbort ? 'Dihentikan oleh pengguna.' : displayErr
+            }
+          });
+          contextUsage = estimateContextUsage(db.getMessages(chatId), target.ctxSize);
+        } catch {}
+      }
+
+      if (isAbort) {
+        sendEvent('aborted', {
+          message: partialMessage
+            ? 'Generasi dihentikan. Progres sebagian tetap disimpan.'
+            : 'Generasi dihentikan oleh pengguna.',
+          ...(partialMessage ? { partialMessage, contextUsage } : {})
+        });
       } else {
-        sendEvent('error', { message: err.message });
+        sendEvent('error', {
+          message: displayErr,
+          ...(partialMessage ? { partialMessage, contextUsage } : {})
+        });
       }
     } finally {
-      activeStreams.delete(chatId);
+      if (activeStreams.get(chatId) === controller) {
+        activeStreams.delete(chatId);
+      }
     }
   }
 
-  async function compactChat(chatId) {
+  async function compactChat(chatId, { signal = null } = {}) {
     const chat = db.getChat(chatId);
     if (!chat) throw new Error('Chat tidak ditemukan.');
     const messages = db.getMessages(chatId);
@@ -1286,12 +1790,19 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
       thinking: collapseRepeatedText(m.thinking || '')
     }));
     const toSummarize = messages.slice(0, -2);
-    const transcript = toSummarize
+    const maxTranscriptChars = Math.max(3000, Math.floor((Number(target.ctxSize) || 8192) * 3.8 * 0.55));
+    let transcript = toSummarize
       .map((m) => `${m.role === 'user' ? 'Pengguna' : 'Asisten'}: ${collapseRepeatedText(m.content || '').slice(0, 1200)}`)
       .join('\n\n');
+    if (transcript.length > maxTranscriptChars) {
+      transcript = `...[bagian awal dipangkas agar muat konteks]...\n\n${transcript.slice(-maxTranscriptChars)}`;
+    }
 
     const headers = { 'Content-Type': 'application/json' };
     if (target.apiKey) headers.Authorization = `Bearer ${target.apiKey}`;
+    const reqSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(45000)])
+      : AbortSignal.timeout(45000);
 
     const res = await fetch(`${target.baseUrl}/chat/completions`, {
       method: 'POST',
@@ -1309,17 +1820,21 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
           { role: 'user', content: transcript }
         ],
         ...(target.provider === 'llama-server'
-          ? { chat_template_kwargs: { enable_thinking: false } }
+          ? {
+              chat_template_kwargs: { enable_thinking: false },
+              repeat_penalty: 1.06,
+              presence_penalty: 0.3
+            }
           : {})
       }),
-      signal: AbortSignal.timeout(45000)
+      signal: reqSignal
     });
 
     if (!res.ok) {
       throw new Error(`Gagal meringkas percakapan (HTTP ${res.status}).`);
     }
     const data = await res.json();
-    const summaryText = data.choices?.[0]?.message?.content?.trim();
+    const summaryText = collapseRepeatedText(data.choices?.[0]?.message?.content?.trim() || '');
     if (!summaryText) throw new Error('Model mengembalikan ringkasan kosong.');
 
     const compacted = db.replaceMessages(chatId, [

@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using Microsoft.Web.WebView2.Core;
 
 namespace NoriAI;
@@ -29,11 +30,14 @@ public partial class MainWindow : Window
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
         ApplyNativeTheme(true);
+        StartSplashAnimations();
         try
         {
             _appRoot = ResolveAppRoot();
+            StatusTitle.Text = "Menyalakan server Nori AI...";
             int port = await StartBackendServerAsync(_appRoot);
 
+            StatusTitle.Text = "Memuat ruang kerja studio...";
             string userDataDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "NoriAI",
@@ -65,7 +69,7 @@ public partial class MainWindow : Window
                 if (args.IsSuccess)
                 {
                     WebView.Visibility = Visibility.Visible;
-                    StatusOverlay.Visibility = Visibility.Collapsed;
+                    DismissSplashSmoothly();
                 }
                 else
                 {
@@ -79,6 +83,43 @@ public partial class MainWindow : Window
         {
             ShowFatalError(ex.Message);
         }
+    }
+
+    private void StartSplashAnimations()
+    {
+        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+        SplashCard.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(320)) { EasingFunction = easeOut });
+        SplashScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.92, 1, TimeSpan.FromMilliseconds(360)) { EasingFunction = easeOut });
+        SplashScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.92, 1, TimeSpan.FromMilliseconds(360)) { EasingFunction = easeOut });
+        SplashShift.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(12, 0, TimeSpan.FromMilliseconds(360)) { EasingFunction = easeOut });
+
+        var sweep = new DoubleAnimation(-74, 192, TimeSpan.FromMilliseconds(1150))
+        {
+            RepeatBehavior = RepeatBehavior.Forever,
+            EasingFunction = new PowerEase { EasingMode = EasingMode.EaseInOut, Power = 1.6 }
+        };
+        SplashBarTransform.BeginAnimation(TranslateTransform.XProperty, sweep);
+    }
+
+    private void DismissSplashSmoothly()
+    {
+        if (StatusOverlay.Visibility != Visibility.Visible) return;
+        SplashBarTransform.BeginAnimation(TranslateTransform.XProperty, null);
+
+        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var fadeOut = new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(260)) { EasingFunction = easeOut };
+        var zoomX = new DoubleAnimation(1, 1.03, TimeSpan.FromMilliseconds(280)) { EasingFunction = easeOut };
+        var zoomY = new DoubleAnimation(1, 1.03, TimeSpan.FromMilliseconds(280)) { EasingFunction = easeOut };
+
+        fadeOut.Completed += (_, _) =>
+        {
+            StatusOverlay.Visibility = Visibility.Collapsed;
+            StatusOverlay.IsHitTestVisible = false;
+        };
+
+        StatusOverlay.BeginAnimation(OpacityProperty, fadeOut);
+        OverlayScale.BeginAnimation(ScaleTransform.ScaleXProperty, zoomX);
+        OverlayScale.BeginAnimation(ScaleTransform.ScaleYProperty, zoomY);
     }
 
     private string ResolveAppRoot()
@@ -212,13 +253,19 @@ public partial class MainWindow : Window
             DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref useDark, sizeof(int));
         }
 
-        var bg = (Color)ColorConverter.ConvertFromString(isDark ? "#161719" : "#F6F5F0");
+        var bg = (Color)ColorConverter.ConvertFromString(isDark ? "#171516" : "#F7F4F2");
         Background = new SolidColorBrush(bg);
     }
 
     private void ShowFatalError(string message)
     {
+        SplashBarTransform.BeginAnimation(TranslateTransform.XProperty, null);
+        SplashProgressTrack.Visibility = Visibility.Collapsed;
+        StatusOverlay.BeginAnimation(OpacityProperty, null);
+        StatusOverlay.Opacity = 1;
         StatusOverlay.Visibility = Visibility.Visible;
+        StatusOverlay.IsHitTestVisible = true;
+        SplashCard.Opacity = 1;
         WebView.Visibility = Visibility.Collapsed;
         StatusTitle.Text = "Nori AI Gagal Dimulai";
         StatusDetail.Text = message;

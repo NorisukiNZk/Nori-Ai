@@ -290,8 +290,11 @@ export function createDb(dbPath) {
             (id, chat_id, role, content, thinking, tool_events_json, attachments_json, metrics_json, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
-        let ts = Date.now();
+        const firstExistingTs = messages.find((m) => Number.isFinite(m.createdAt))?.createdAt;
+        let lastTs = firstExistingTs ? Math.min(Date.now(), firstExistingTs - messages.length - 1) : Date.now() - 1;
         for (const msg of messages) {
+          const nextTs = Number.isFinite(msg.createdAt) ? Math.max(msg.createdAt, lastTs + 1) : lastTs + 1;
+          lastTs = nextTs;
           stmt.run(
             msg.id || crypto.randomUUID(),
             chatId,
@@ -301,7 +304,7 @@ export function createDb(dbPath) {
             JSON.stringify(msg.toolEvents || []),
             JSON.stringify(msg.attachments || []),
             JSON.stringify(msg.metrics || {}),
-            msg.createdAt || ts++
+            nextTs
           );
         }
         db.prepare('UPDATE chats SET updated_at = ? WHERE id = ?').run(Date.now(), chatId);

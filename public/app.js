@@ -22,6 +22,10 @@ const state = {
   inspectorWide: false,
   inspectorTab: 'files',
   changesFilter: 'all',
+  terminalFilter: 'all',
+  collapsedDirs: new Set(),
+  expandAllDiffs: false,
+  editorFocused: false,
   workspaceTreeItems: [],
   liveCommandsMap: new Map(),
   paletteItems: [],
@@ -93,7 +97,13 @@ function flashCopiedButton(btn, label = 'Tersalin') {
 }
 
 const prefersReducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-const SEGMENTED_CONTAINERS = ['.mode-switch', '.inspector-tabs', '#changesFilterGroup', '.theme-switch'];
+const SEGMENTED_CONTAINERS = [
+  '.mode-switch',
+  '.inspector-tabs',
+  '#changesFilterGroup',
+  '#terminalFilterGroup',
+  '.theme-switch'
+];
 
 function syncSlidingPill(container) {
   if (!container) return;
@@ -150,7 +160,9 @@ function initInteractiveEffects() {
         spotRaf = 0;
         const ev = lastSpotEv;
         if (!ev) return;
-        const target = ev.target?.closest?.('.mission-card, .panel-card, .status-cell, .composer-box');
+        const target = ev.target?.closest?.(
+          '.mission-card, .panel-card, .status-cell, .composer-box, .proposal-card, .command-card, .history-item'
+        );
         if (!target) return;
         const rect = target.getBoundingClientRect();
         target.style.setProperty('--mx', `${Math.round(ev.clientX - rect.left)}px`);
@@ -165,7 +177,9 @@ function initInteractiveEffects() {
     'pointerdown',
     (e) => {
       if (prefersReducedMotion() || e.button !== 0) return;
-      const btn = e.target?.closest?.('.btn:not(:disabled), .tool-btn:not(:disabled), .mission-card');
+      const btn = e.target?.closest?.(
+        '.btn:not(:disabled), .tool-btn:not(:disabled), .mission-card, .tree-dir-btn, .tree-row, .ws-path-trigger, .history-btn'
+      );
       if (!btn) return;
       const rect = btn.getBoundingClientRect();
       const size = Math.max(rect.width, rect.height) * 1.9;
@@ -187,6 +201,13 @@ function initInteractiveEffects() {
 function flashProposalCards(ids) {
   if (!Array.isArray(ids) || ids.length === 0) return;
   requestAnimationFrame(() => {
+    const sumBar = $('#changesSummaryBar');
+    if (sumBar && !sumBar.hidden) {
+      sumBar.classList.remove('summary-flash');
+      void sumBar.offsetWidth;
+      sumBar.classList.add('summary-flash');
+      setTimeout(() => sumBar.classList.remove('summary-flash'), 680);
+    }
     for (const id of ids) {
       document.querySelectorAll(`[data-proposal-id="${CSS.escape(String(id))}"]`).forEach((card) => {
         card.classList.remove('proposal-flash');
@@ -561,7 +582,14 @@ function renderGpuAndRuntime() {
 function updateContextPill() {
   const pct = state.contextUsage?.percent ?? 0;
   $('#contextPctLabel').textContent = `${pct}%`;
-  $('#contextBarFill').style.width = `${Math.min(100, pct)}%`;
+  const fill = $('#contextBarFill');
+  fill.style.width = `${Math.min(100, pct)}%`;
+  fill.classList.toggle('warn', pct >= 65 && pct < 80);
+  fill.classList.toggle('danger', pct >= 80);
+  const pill = $('#contextPill');
+  if (pill) {
+    pill.title = `Estimasi konteks ${pct}% (Auto-Compact otomatis aktif saat >= 80%)`;
+  }
 }
 
 function updateWorkspaceLabels() {
@@ -569,19 +597,33 @@ function updateWorkspaceLabels() {
   const shortName = ws ? ws.split(/[/\\]/).filter(Boolean).pop() || ws : 'Folder';
   $('#workspaceTopLabel').textContent = ws || 'Pilih folder kerja';
   $('#composerFolderLabel').textContent = shortName;
-  $('#filesWorkspacePath').textContent = ws || 'Belum ada folder dipilih';
+  const pathEl = $('#filesWorkspacePath');
+  if (pathEl) {
+    pathEl.textContent = ws || 'Pilih folder proyek...';
+    pathEl.title = ws || 'Klik untuk memilih folder kerja proyek';
+  }
 }
 
 function updateProposalBadge() {
   const pending = state.proposals.filter((p) => p.status === 'pending').length;
-  for (const sel of ['#pendingProposalBadge', '#inspectorToggleCount', '#inspectorChangesCount']) {
+  const total = state.proposals.length;
+  for (const sel of ['#pendingProposalBadge', '#inspectorToggleCount']) {
     const badge = $(sel);
     if (!badge) continue;
     badge.textContent = String(pending);
     badge.hidden = pending === 0;
   }
+  const tabCount = $('#inspectorChangesCount');
+  if (tabCount) {
+    tabCount.textContent = String(pending > 0 ? pending : total);
+    tabCount.hidden = total === 0;
+    tabCount.classList.toggle('neutral', pending === 0);
+  }
   updateBulkProposalBar();
   renderCanvasProposals();
+  if (state.workspaceTreeItems.length > 0) {
+    renderWorkspaceTreeList();
+  }
 }
 
 function renderBulkProposalBarHtml(inCanvas = false) {
@@ -654,36 +696,180 @@ function setAgentMode(mode) {
 }
 
 // --- Chat History ---
-function renderHistory() {
+function getChatTimeGroup(ts) {
+  const d = new Date(Number(ts) || Date.now());
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startYesterday = startToday - 86400000;
+  const startWeek = startToday - 6 * 86400000;
+  const t = d.getTime();
+  if (t >= startToday) return 'Hari Ini';
+  if (t >= startYesterday) return 'Kemarin';
+  if (t >= startWeek) return '7 Hari Terakhir';
+  return 'Lebih Lama';
+}
+
+function getWorkspaceBasename(wsPath) {
+  const clean = String(wsPath || '').replace(/[\\/]+$/, '');
+  if (!clean) return '';
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || clean;
+}
+
+function syncActiveHistoryStreaming() {
+  const list = $('#historyList');
+  if (!list) return;
+  for (const row of list.querySelectorAll('.history-item')) {
+    const isTarget = Boolean(state.streaming && row.dataset.chatRow === state.activeChatId);
+    row.classList.toggle('is-streaming', isTarget);
+    const bars = row.querySelector('.history-live-bars');
+    if (bars) bars.hidden = !isTarget;
+  }
+}
+
+function startInlineChatRename(chatId, rowEl) {
+  const chat = state.chats.find((c) => c.id === chatId);
+  if (!chat || !rowEl || rowEl.querySelector('.history-rename-input')) return;
+  const titleEl = rowEl.querySelector('.history-title');
+  if (!titleEl) return;
+
+  const original = chat.title || 'Chat baru';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'history-rename-input';
+  input.value = original;
+  input.maxLength = 120;
+  input.setAttribute('aria-label', 'Judul sesi baru');
+  titleEl.replaceWith(input);
+  rowEl.classList.add('is-renaming');
+  input.focus();
+  input.select();
+
+  let done = false;
+  const finish = async (save) => {
+    if (done) return;
+    done = true;
+    const nextTitle = input.value.trim();
+    if (save && nextTitle && nextTitle !== original) {
+      try {
+        const updated = await apiJson(`/api/chats/${chatId}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ title: nextTitle })
+        });
+        chat.title = updated.title;
+        if (state.activeChatId === chatId) {
+          state.activeChat = updated;
+          $('#topbarTitle').textContent = updated.title;
+        }
+        showToast('Judul sesi diperbarui.', 'ok');
+      } catch (err) {
+        showToast(err.message, 'err');
+      }
+    }
+    renderHistory({ animate: false });
+  };
+
+  input.addEventListener('click', (ev) => ev.stopPropagation());
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      finish(true);
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      finish(false);
+    }
+  });
+  input.addEventListener('blur', () => finish(true));
+}
+
+function renderHistory({ animate = true } = {}) {
   $('#historyCount').textContent = String(state.chats.length);
   const list = $('#historyList');
   const query = $('#historySearchInput').value.trim();
+  const clearBtn = $('#historySearchClearBtn');
+  const metaEl = $('#historySearchMeta');
+  if (clearBtn) clearBtn.hidden = query.length === 0;
+  if (metaEl) {
+    metaEl.hidden = query.length === 0;
+    if (query.length > 0) metaEl.textContent = `${state.chats.length}`;
+  }
 
   if (state.chats.length === 0) {
-    list.innerHTML = `<p class="muted-text" style="padding: 10px 8px;">${
-      query ? 'Tidak ada percakapan yang cocok dengan pencarian.' : 'Belum ada riwayat percakapan.'
-    }</p>`;
+    list.innerHTML = `
+      <div class="history-empty">
+        <p class="history-empty-title">${query ? 'Tidak ada sesi yang cocok' : 'Belum ada riwayat sesi'}</p>
+        <p class="history-empty-desc">${
+          query
+            ? 'Coba kata kunci lain atau bersihkan filter pencarian.'
+            : 'Mulai sesi baru untuk mencatat percakapan dan perubahan proyek.'
+        }</p>
+        <button type="button" class="btn btn-outline btn-xs" ${query ? 'data-clear-history-search="1"' : 'data-create-chat-empty="1"'}>
+          ${query ? 'Reset pencarian' : 'Buat sesi baru'}
+        </button>
+      </div>
+    `;
     return;
   }
 
-  list.innerHTML = state.chats
-    .map((chat) => {
+  const groupOrder = ['Hari Ini', 'Kemarin', '7 Hari Terakhir', 'Lebih Lama'];
+  const groups = new Map(groupOrder.map((g) => [g, []]));
+  for (const chat of state.chats) {
+    const label = getChatTimeGroup(chat.updatedAt);
+    groups.get(label).push(chat);
+  }
+
+  let rowIndex = 0;
+  const parts = [];
+  for (const label of groupOrder) {
+    const items = groups.get(label);
+    if (!items || items.length === 0) continue;
+    parts.push(`
+      <div class="history-group-head" role="presentation">
+        <span class="history-group-label">${escapeHtml(label)}</span>
+        <span class="history-group-count mono">${items.length}</span>
+      </div>
+    `);
+    for (const chat of items) {
       const active = chat.id === state.activeChatId;
-      return `
-        <div class="history-item-wrap ${active ? 'active' : ''}" role="listitem">
-          <button type="button" class="history-item" data-chat-id="${escapeHtml(chat.id)}">
-            <span class="history-title">${escapeHtml(chat.title)}</span>
-            <span class="history-meta">${escapeHtml(formatRelativeTime(chat.updatedAt))}</span>
+      const isStreamingHere = Boolean(active && state.streaming);
+      const wsName = getWorkspaceBasename(chat.workspacePath);
+      const msgCount = Number(chat.messageCount) || 0;
+      const timeLabel = formatRelativeTime(chat.updatedAt);
+      const metaSummary = msgCount > 0 ? `${timeLabel} · ${msgCount} pesan` : timeLabel;
+      const animClass = animate ? 'history-enter' : '';
+      const staggerIdx = Math.min(rowIndex++, 9);
+
+      parts.push(`
+        <div class="history-item ${active ? 'active' : ''} ${isStreamingHere ? 'is-streaming' : ''} ${animClass}" role="listitem" data-chat-row="${escapeHtml(chat.id)}" style="--row-i:${staggerIdx}">
+          <button type="button" class="history-btn" data-chat-id="${escapeHtml(chat.id)}" ${active ? 'aria-current="true"' : ''}>
+            <span class="history-row-top">
+              <span class="history-title" title="${escapeHtml(chat.title)}">${escapeHtml(chat.title)}</span>
+              <span class="live-bars history-live-bars" aria-label="Sedang berjalan" ${isStreamingHere ? '' : 'hidden'}><i></i><i></i><i></i></span>
+            </span>
+            <span class="history-meta-row">
+              ${wsName ? `<span class="history-ws-tag mono" title="${escapeHtml(chat.workspacePath)}">${escapeHtml(wsName)}</span>` : ''}
+              <span class="history-meta mono">${escapeHtml(metaSummary)}</span>
+            </span>
           </button>
-          <button type="button" class="history-del-btn" data-delete-chat="${escapeHtml(chat.id)}" aria-label="Hapus percakapan ${escapeHtml(chat.title)}" title="Hapus chat">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-              <path d="M5 7h14M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" />
-            </svg>
-          </button>
+          <div class="history-actions">
+            <button type="button" class="history-act-btn" data-rename-chat="${escapeHtml(chat.id)}" aria-label="Ubah judul ${escapeHtml(chat.title)}" title="Ubah judul">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                <path d="M4 20h4l10.5-10.5-4-4L4 16v4z" />
+                <path d="M13.5 6.5l4 4" />
+              </svg>
+            </button>
+            <button type="button" class="history-act-btn is-danger" data-delete-chat="${escapeHtml(chat.id)}" aria-label="Hapus percakapan ${escapeHtml(chat.title)}" title="Hapus sesi">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                <path d="M5 7h14M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" />
+              </svg>
+            </button>
+          </div>
         </div>
-      `;
-    })
-    .join('');
+      `);
+    }
+  }
+
+  list.innerHTML = parts.join('');
 }
 
 async function loadChats(search = '') {
@@ -710,7 +896,7 @@ async function selectChat(chatId) {
   updateWorkspaceLabels();
   updateContextPill();
   updateProposalBadge();
-  renderHistory();
+  renderHistory({ animate: false });
   renderMessages();
   renderInspectorTerminal();
   if (state.inspectorOpen && state.inspectorTab === 'files') {
@@ -727,19 +913,19 @@ async function createAndSelectChat() {
 }
 
 // --- Proposal Diff Card ---
-function renderProposalCardHtml(proposal) {
+function renderProposalCardHtml(proposal, { collapsibleDone = false } = {}) {
   const isDelete = proposal.kind === 'delete';
   const isMove = proposal.kind === 'move';
 
-  let statusText = isDelete ? 'Menunggu persetujuan hapus' : 'Menunggu persetujuan';
+  let statusText = isDelete ? 'Menunggu hapus' : 'Menunggu';
   if (proposal.status === 'approved') {
-    if (isDelete) statusText = 'Disetujui dan dihapus';
-    else if (isMove) statusText = proposal.autoApplied ? 'Diterapkan otomatis (dipindahkan)' : 'Disetujui dan dipindahkan';
-    else statusText = proposal.autoApplied ? 'Diterapkan otomatis' : 'Disetujui dan disimpan';
+    if (isDelete) statusText = 'Dihapus';
+    else if (isMove) statusText = proposal.autoApplied ? 'Auto-pindah' : 'Dipindahkan';
+    else statusText = proposal.autoApplied ? 'Auto-tulis' : 'Diterapkan';
   } else if (proposal.status === 'rejected') {
     statusText = 'Ditolak';
   } else if (proposal.status === 'reverted') {
-    statusText = 'Dikembalikan (Undo)';
+    statusText = 'Undo';
   }
 
   const jumpPath = isMove
@@ -764,9 +950,9 @@ function renderProposalCardHtml(proposal) {
     ? ''
     : isDelete
       ? proposal.diff?.removed
-        ? `<span class="mono" style="margin-left: 8px; font-size: 12px;">-${proposal.diff.removed} baris</span>`
+        ? `<span class="diff-stat-pill del mono">-${proposal.diff.removed}</span>`
         : ''
-      : `<span class="mono" style="margin-left: 8px; font-size: 12px;">+${proposal.diff?.added ?? 0} / -${proposal.diff?.removed ?? 0}</span>`;
+      : `<span class="diff-stat-group mono"><span class="diff-stat-pill add">+${proposal.diff?.added ?? 0}</span><span class="diff-stat-pill del">-${proposal.diff?.removed ?? 0}</span></span>`;
 
   const diffHtml = (proposal.diff?.lines || [])
     .map((line) => {
@@ -777,6 +963,32 @@ function renderProposalCardHtml(proposal) {
 
   const approveClass = isDelete ? 'btn btn-danger btn-sm' : 'btn btn-primary btn-sm';
   const approveLabel = isDelete ? 'Setujui &amp; Hapus' : isMove ? 'Setujui &amp; Pindahkan' : 'Setujui &amp; Simpan';
+
+  if (collapsibleDone && proposal.status !== 'pending') {
+    const openAttr = state.expandAllDiffs ? ' open' : '';
+    const inlineUndo =
+      proposal.status === 'approved' && proposal.canUndo !== false
+        ? `<button type="button" class="btn btn-outline btn-xs" data-undo-proposal="${escapeHtml(proposal.id)}" title="Kembalikan isi file sebelum perubahan ini">Undo</button>`
+        : '';
+    return `
+      <details class="proposal-card collapsible-proposal ${escapeHtml(proposal.status)}${isDelete ? ' kind-delete' : ''}" data-proposal-id="${escapeHtml(proposal.id)}"${openAttr}>
+        <summary class="proposal-head proposal-summary">
+          <div class="proposal-summary-main">
+            <svg class="proposal-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+              <path d="M9 6l6 6-6 6" />
+            </svg>
+            ${titleHtml}
+          </div>
+          <div class="proposal-summary-meta">
+            ${statsHtml}
+            <span class="proposal-status-chip">${escapeHtml(statusText)}</span>
+            ${inlineUndo}
+          </div>
+        </summary>
+        <pre class="diff-view mono">${diffHtml || '<span class="diff-line ctx">(Tidak ada selisih baris)</span>'}</pre>
+      </details>
+    `;
+  }
 
   let actionsHtml = '';
   if (proposal.status === 'pending') {
@@ -793,11 +1005,11 @@ function renderProposalCardHtml(proposal) {
   return `
     <div class="proposal-card ${escapeHtml(proposal.status)}${isDelete ? ' kind-delete' : ''}" data-proposal-id="${escapeHtml(proposal.id)}">
       <div class="proposal-head">
-        <div>
+        <div class="proposal-summary-main">
           ${titleHtml}
           ${statsHtml}
         </div>
-        <span style="font-size: 12.5px; font-weight: 600;">${escapeHtml(statusText)}</span>
+        <span class="proposal-status-chip">${escapeHtml(statusText)}</span>
       </div>
       <pre class="diff-view mono">${diffHtml || '<span class="diff-line ctx">(Tidak ada selisih baris)</span>'}</pre>
       ${actionsHtml}
@@ -808,14 +1020,14 @@ function renderProposalCardHtml(proposal) {
 function renderCommandCardHtml(cmd) {
   const statusMap = {
     pending: 'Menunggu izin',
-    running: 'Sedang berjalan...',
-    done: `Selesai (exit ${cmd.exitCode ?? 0})`,
-    error: cmd.timedOut ? 'Waktu habis (timeout)' : `Gagal (exit ${cmd.exitCode ?? -1})`,
-    rejected: 'Ditolak pengguna',
+    running: 'Berjalan...',
+    done: `Exit ${cmd.exitCode ?? 0}`,
+    error: cmd.timedOut ? 'Timeout' : `Exit ${cmd.exitCode ?? -1}`,
+    rejected: 'Ditolak',
     cancelled: 'Dibatalkan'
   };
   const statusText = statusMap[cmd.status] || cmd.status;
-  const cwdLabel = cmd.relCwd && cmd.relCwd !== '.' ? `folder ${cmd.relCwd}` : 'folder kerja';
+  const cwdLabel = cmd.relCwd && cmd.relCwd !== '.' ? cmd.relCwd : '.';
   const reasonHtml = cmd.reason ? `<p class="command-reason">${escapeHtml(cmd.reason)}</p>` : '';
   const outputHtml = cmd.output
     ? `<pre class="diff-view mono">${escapeHtml(cmd.output)}${cmd.truncated ? '\n...(output dipotong)' : ''}</pre>`
@@ -824,22 +1036,22 @@ function renderCommandCardHtml(cmd) {
   if (cmd.status === 'pending') {
     actionsHtml = `<div class="proposal-actions">
         <button type="button" class="btn btn-outline btn-sm" data-reject-command="${escapeHtml(cmd.id)}">Tolak</button>
-        <button type="button" class="btn btn-primary btn-sm" data-approve-command="${escapeHtml(cmd.id)}">Jalankan Perintah</button>
+        <button type="button" class="btn btn-primary btn-sm" data-approve-command="${escapeHtml(cmd.id)}">Jalankan</button>
       </div>`;
   } else if (cmd.output) {
     actionsHtml = `<div class="proposal-actions">
-        <button type="button" class="btn btn-outline btn-sm" data-copy-cmd-output="${escapeHtml(cmd.id)}">Salin Output</button>
+        <button type="button" class="btn btn-outline btn-xs" data-copy-cmd-output="${escapeHtml(cmd.id)}">Salin Output</button>
       </div>`;
   }
 
   return `
     <div class="command-card ${escapeHtml(cmd.status)}" data-command-id="${escapeHtml(cmd.id)}">
       <div class="proposal-head">
-        <strong class="mono">Perintah (${escapeHtml(cwdLabel)})</strong>
-        <span style="font-size: 12.5px; font-weight: 600;">${escapeHtml(statusText)}</span>
+        <span class="cmd-cwd-chip mono" title="Direktori kerja perintah">${escapeHtml(cwdLabel)}</span>
+        <span class="proposal-status-chip mono">${escapeHtml(statusText)}</span>
       </div>
       <div class="command-body">
-        <code class="command-line mono">$ ${escapeHtml(cmd.command)}</code>
+        <code class="command-line mono"><span class="cmd-prompt">$</span> ${escapeHtml(cmd.command)}</code>
         ${reasonHtml}
       </div>
       ${outputHtml}
@@ -1083,9 +1295,28 @@ function renderMessageItemHtml(msg, isLastAssistant) {
     : '';
   const isPlanMsg = msg.metrics?.agentMode === 'plan';
   const modeTag = isPlanMsg ? '<span class="mode-tag">Mode Plan</span>' : '';
+  const isInterrupted = Boolean(msg.metrics?.interrupted);
+  const isTruncated = Boolean(msg.metrics?.truncatedByLength);
+  const statusBannerHtml = isInterrupted
+    ? `<div class="msg-status-banner ${msg.metrics?.interruptType === 'error' ? 'is-error' : 'is-warn'}" role="status">${escapeHtml(
+        msg.metrics?.interruptType === 'error'
+          ? msg.metrics?.interruptReason || 'Generasi terhenti karena gangguan koneksi atau model.'
+          : 'Generasi dihentikan sebagian. Progres sebelumnya tetap tersimpan.'
+      )}</div>`
+    : isTruncated
+      ? '<div class="msg-status-banner is-warn" role="status">Jawaban terpotong batas panjang output model. Klik Lanjutkan untuk meneruskan dari titik terakhir.</div>'
+      : '';
   const execPlanBtn =
     isLastAssistant && isPlanMsg
       ? '<button type="button" class="msg-action-btn msg-action-accent" data-exec-plan="1">Setujui &amp; Lanjut (Act)</button>'
+      : '';
+  const continueBtn =
+    isLastAssistant && (isInterrupted || isTruncated)
+      ? '<button type="button" class="msg-action-btn msg-action-accent" data-continue-msg="1">Lanjutkan</button>'
+      : '';
+  const markdownHtml =
+    msg.content || (!isInterrupted && !(msg.toolEvents && msg.toolEvents.length > 0))
+      ? `<div class="msg-markdown">${renderMarkdown(msg.content)}</div>`
       : '';
 
   return `
@@ -1100,10 +1331,12 @@ function renderMessageItemHtml(msg, isLastAssistant) {
         ${proposalsHtml}
         ${commandsHtml}
         ${thinkingHtml}
-        <div class="msg-markdown">${renderMarkdown(msg.content)}</div>
+        ${markdownHtml}
+        ${statusBannerHtml}
         <div class="msg-footer">
           <button type="button" class="msg-action-btn" data-copy-msg="${escapeHtml(msg.id)}">Salin</button>
           ${regenBtn}
+          ${continueBtn}
           ${execPlanBtn}
           ${speedText}
         </div>
@@ -1145,6 +1378,10 @@ function setStreamingUi(isStreaming) {
   const composer = $('#composerBox');
   if (composer) composer.dataset.streaming = isStreaming ? 'true' : 'false';
   $('.workbench-chat')?.classList.toggle('is-streaming', isStreaming);
+  syncActiveHistoryStreaming();
+  if (!isStreaming && $('#contextPill')) {
+    delete $('#contextPill').dataset.compacting;
+  }
 }
 
 async function sendMessage({ content, regenerate = false } = {}) {
@@ -1255,7 +1492,32 @@ async function sendMessage({ content, regenerate = false } = {}) {
         return;
       }
 
-      if (evName === 'user_message') {
+      if (evName === 'compacting') {
+        setLiveBadge('Meringkas konteks');
+        const pill = $('#contextPill');
+        if (pill) pill.dataset.compacting = 'true';
+      } else if (evName === 'chat_compacted') {
+        state.messages = data.messages || [];
+        if (data.contextUsage) {
+          state.contextUsage = data.contextUsage;
+          updateContextPill();
+        }
+        const pill = $('#contextPill');
+        if (pill) {
+          delete pill.dataset.compacting;
+          pill.classList.remove('ctx-flash');
+          void pill.offsetWidth;
+          pill.classList.add('ctx-flash');
+          setTimeout(() => pill.classList.remove('ctx-flash'), 820);
+        }
+        renderMessages();
+        col.appendChild(liveEl);
+        setLiveBadge('Memproses');
+        showToast(
+          `Konteks ${data.beforePercent}% diringkas otomatis ke ${data.contextUsage?.percent ?? 0}%.`,
+          'ok'
+        );
+      } else if (evName === 'user_message') {
         state.messages.push(data);
         renderMessages();
         col.appendChild(liveEl);
@@ -1318,19 +1580,43 @@ async function sendMessage({ content, regenerate = false } = {}) {
         loadChats($('#historySearchInput').value.trim());
       } else if (evName === 'aborted') {
         showToast(data.message || 'Generasi dihentikan.');
+        if (data.partialMessage) {
+          state.messages.push(data.partialMessage);
+          state.liveCommandsMap.clear();
+          if (data.contextUsage) {
+            state.contextUsage = data.contextUsage;
+            updateContextPill();
+          }
+        }
         liveEl.remove();
         renderMessages();
+        if (data.partialMessage) {
+          renderInspectorTerminal();
+          loadChats($('#historySearchInput').value.trim());
+        }
       } else if (evName === 'error') {
         showToast(data.message || 'Terjadi kesalahan saat memanggil model.', 'err');
+        if (data.partialMessage) {
+          state.messages.push(data.partialMessage);
+          state.liveCommandsMap.clear();
+          if (data.contextUsage) {
+            state.contextUsage = data.contextUsage;
+            updateContextPill();
+          }
+        }
         liveEl.remove();
         renderMessages();
+        if (data.partialMessage) {
+          renderInspectorTerminal();
+          loadChats($('#historySearchInput').value.trim());
+        }
       }
     };
 
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      buf += decoder.decode(value, { stream: true });
+      buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
       let sep;
       while ((sep = buf.indexOf('\n\n')) !== -1) {
         const block = buf.slice(0, sep);
@@ -1338,6 +1624,8 @@ async function sendMessage({ content, regenerate = false } = {}) {
         if (block.trim()) handleSseBlock(block);
       }
     }
+    buf += decoder.decode().replace(/\r\n/g, '\n');
+    if (buf.trim()) handleSseBlock(buf);
   } catch (err) {
     if (err.name !== 'AbortError') {
       showToast(err.message, 'err');
@@ -1394,30 +1682,128 @@ async function handleFileAttachments(fileList) {
 }
 
 // --- Studio Inspector: Files, Changes & Terminal ---
+function getFileExtTag(filename) {
+  const base = String(filename || '').split(/[/\\]/).pop() || '';
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0 || dot === base.length - 1) return 'TXT';
+  const ext = base.slice(dot + 1).toUpperCase();
+  const aliases = {
+    CS: 'C#',
+    CSPROJ: 'NET',
+    XAML: 'XAML',
+    MJS: 'JS',
+    CJS: 'JS',
+    TSX: 'TSX',
+    JSX: 'JSX',
+    YAML: 'YML',
+    MARKDOWN: 'MD',
+    PS1: 'PS1'
+  };
+  return aliases[ext] || ext.slice(0, 4);
+}
+
+function getFileStatusMap() {
+  const map = new Map();
+  for (const p of state.proposals) {
+    const paths = [p.path, p.toPath].filter(Boolean);
+    for (const filePath of paths) {
+      const prev = map.get(filePath);
+      if (p.status === 'pending') {
+        map.set(filePath, 'pending');
+      } else if (p.status === 'approved' && prev !== 'pending') {
+        map.set(filePath, 'approved');
+      }
+    }
+  }
+  return map;
+}
+
+function isHiddenByCollapsedAncestor(relPath) {
+  if (state.collapsedDirs.size === 0) return false;
+  const parts = String(relPath || '').split('/');
+  let acc = '';
+  for (let i = 0; i < parts.length - 1; i++) {
+    acc = acc ? `${acc}/${parts[i]}` : parts[i];
+    if (state.collapsedDirs.has(acc)) return true;
+  }
+  return false;
+}
+
 function renderWorkspaceTreeList() {
   const listEl = $('#filesTreeList');
   const query = ($('#filesFilterInput')?.value || '').trim().toLowerCase();
   const items = state.workspaceTreeItems || [];
-  if (items.length === 0) return;
+  const totalFiles = items.filter((i) => i.type === 'file').length;
+  const filesCountEl = $('#inspectorFilesCount');
+  if (filesCountEl) {
+    filesCountEl.textContent = String(totalFiles);
+    filesCountEl.hidden = totalFiles === 0;
+  }
 
+  const matchMeta = $('#filesMatchMeta');
+  if (items.length === 0) {
+    if (matchMeta) matchMeta.hidden = true;
+    return;
+  }
+
+  const statusMap = getFileStatusMap();
   const filtered = query
     ? items.filter((item) => item.type === 'file' && item.path.toLowerCase().includes(query))
-    : items;
+    : items.filter((item) => !isHiddenByCollapsedAncestor(item.path));
+
+  if (matchMeta) {
+    if (query) {
+      matchMeta.textContent = `${filtered.length}/${totalFiles}`;
+      matchMeta.hidden = false;
+    } else {
+      matchMeta.textContent = `${totalFiles} file`;
+      matchMeta.hidden = totalFiles === 0;
+    }
+  }
 
   if (filtered.length === 0) {
-    listEl.innerHTML = `<div class="empty-block"><h3>Tidak ada file cocok</h3><p>Ubah kata kunci filter atau kosongkan untuk melihat semua file.</p></div>`;
+    listEl.innerHTML = `<div class="empty-block"><h3>Tidak ada file cocok</h3><p>Ubah kata kunci pencarian atau kosongkan untuk melihat semua file.</p></div>`;
     return;
   }
 
   listEl.innerHTML = filtered
     .map((item) => {
-      const pad = query ? 10 : 10 + item.depth * 14;
+      const pad = query ? 8 : 8 + item.depth * 14;
       if (item.type === 'dir') {
-        return `<div class="tree-dir-label mono" style="padding-left:${pad}px">${escapeHtml(item.name)}/</div>`;
+        const collapsed = state.collapsedDirs.has(item.path);
+        return `
+          <button type="button" class="tree-dir-btn mono${collapsed ? ' collapsed' : ''}" style="padding-left:${pad}px" data-toggle-dir="${escapeHtml(item.path)}" aria-expanded="${!collapsed}">
+            <svg class="tree-dir-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+              <path d="M6 9l6 6 6-6" />
+            </svg>
+            <svg class="tree-dir-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <path d="M3 6h6l2 2h10v11H3V6z" />
+            </svg>
+            <span class="tree-dir-name">${escapeHtml(item.name)}</span>
+          </button>
+        `;
       }
       const active = item.path === state.canvasFilePath;
-      const label = query ? item.path : item.name;
-      return `<button type="button" class="tree-row mono ${active ? 'active' : ''}" style="padding-left:${pad}px" data-open-file="${escapeHtml(item.path)}">${escapeHtml(label)}</button>`;
+      const extTag = getFileExtTag(item.name);
+      const st = statusMap.get(item.path);
+      const badgeHtml =
+        st === 'pending'
+          ? '<span class="tree-status-dot pending mono" title="Ada usulan edit menunggu persetujuan">P</span>'
+          : st === 'approved'
+            ? '<span class="tree-status-dot modified mono" title="File diubah pada sesi ini">M</span>'
+            : '';
+      const dirHint = query && item.path.includes('/') ? item.path.slice(0, item.path.lastIndexOf('/')) : '';
+      return `
+        <div class="tree-file-row${active ? ' active' : ''}">
+          <button type="button" class="tree-row mono${active ? ' active' : ''}" style="padding-left:${pad}px" data-open-file="${escapeHtml(item.path)}" title="${escapeHtml(item.path)}">
+            <span class="tree-ext-tag">${escapeHtml(extTag)}</span>
+            <span class="tree-file-name">${escapeHtml(item.name)}</span>
+            ${dirHint ? `<span class="tree-file-dir">${escapeHtml(dirHint)}</span>` : ''}
+            ${badgeHtml}
+          </button>
+          <button type="button" class="tree-mention-btn mono" data-mention-file="${escapeHtml(item.path)}" aria-label="Sisipkan ${escapeHtml(item.path)} ke prompt" title="Sisipkan @${escapeHtml(item.path)} ke chat">@</button>
+        </div>
+      `;
     })
     .join('');
 }
@@ -1425,11 +1811,17 @@ function renderWorkspaceTreeList() {
 async function loadWorkspaceTree() {
   const dir = state.activeChat?.workspacePath || '';
   const listEl = $('#filesTreeList');
-  $('#filesWorkspacePath').textContent = dir || 'Belum ada folder dipilih';
+  const pathEl = $('#filesWorkspacePath');
+  if (pathEl) {
+    pathEl.textContent = dir || 'Pilih folder proyek...';
+    pathEl.title = dir || 'Klik untuk memilih folder kerja proyek';
+  }
 
   if (!dir) {
     state.workspaceTreeItems = [];
-    listEl.innerHTML = `<div class="empty-block"><h3>Belum ada folder kerja</h3><p>Klik tombol Folder di atas untuk memilih proyek dan menjelajahi file.</p></div>`;
+    if ($('#inspectorFilesCount')) $('#inspectorFilesCount').hidden = true;
+    if ($('#filesMatchMeta')) $('#filesMatchMeta').hidden = true;
+    listEl.innerHTML = `<div class="empty-block"><h3>Belum ada folder kerja</h3><p>Klik jalur folder di atas untuk memilih proyek dan menjelajahi file.</p></div>`;
     return;
   }
 
@@ -1438,6 +1830,7 @@ async function loadWorkspaceTree() {
     const data = await apiJson(`/api/workspace/tree?dir=${encodeURIComponent(dir)}`);
     state.workspaceTreeItems = data.items || [];
     if (state.workspaceTreeItems.length === 0) {
+      if ($('#inspectorFilesCount')) $('#inspectorFilesCount').hidden = true;
       listEl.innerHTML = `<div class="empty-block"><h3>Folder kosong</h3><p>Tidak ditemukan file di folder ini.</p></div>`;
       return;
     }
@@ -1448,16 +1841,32 @@ async function loadWorkspaceTree() {
   }
 }
 
+function setEditorFocused(focused) {
+  state.editorFocused = Boolean(focused);
+  const split = $('#inspectorFilesSplit');
+  const btn = $('#toggleFocusEditorBtn');
+  if (split) split.classList.toggle('editor-focused', state.editorFocused);
+  if (btn) {
+    btn.classList.toggle('active', state.editorFocused);
+    btn.setAttribute('aria-pressed', String(state.editorFocused));
+    btn.title = state.editorFocused
+      ? 'Tampilkan kembali daftar file'
+      : 'Perluas editor (sembunyikan daftar file)';
+  }
+}
+
 function closeCanvasEditor() {
   state.canvasFilePath = '';
   state.canvasDirty = false;
+  setEditorFocused(false);
   const drawer = $('#inspectorEditorDrawer');
   const split = $('#inspectorFilesSplit');
   if (drawer) drawer.hidden = true;
   if (split) split.classList.remove('has-open-file');
   if ($('#saveCanvasBtn')) $('#saveCanvasBtn').disabled = true;
   if ($('#canvasDirtyTag')) $('#canvasDirtyTag').hidden = true;
-  $$('.tree-row[data-open-file]').forEach((btn) => btn.classList.remove('active'));
+  if ($('#canvasLangBadge')) $('#canvasLangBadge').hidden = true;
+  $$('.tree-row[data-open-file], .tree-file-row').forEach((el) => el.classList.remove('active'));
 }
 
 function updateCodeEditorGutter(ta, gutterEl) {
@@ -1466,6 +1875,16 @@ function updateCodeEditorGutter(ta, gutterEl) {
   const nums = [];
   for (let i = 1; i <= count; i++) nums.push(String(i));
   gutterEl.textContent = nums.join('\n');
+}
+
+function updateEditorCursorPos(ta) {
+  const el = $('#canvasCursorPos');
+  if (!ta || !el) return;
+  const pos = ta.selectionStart ?? 0;
+  const before = ta.value.slice(0, pos);
+  const line = before.split('\n').length;
+  const col = pos - before.lastIndexOf('\n');
+  el.textContent = `Baris ${line}, Kol ${col}`;
 }
 
 async function saveActiveCanvasFile() {
@@ -1501,8 +1920,17 @@ async function openFileInCanvas(relPath) {
     );
     state.canvasFilePath = file.path;
     state.canvasDirty = false;
-    $('#canvasFileName').textContent = file.path;
-    $('#canvasFileMeta').textContent = `${file.totalLines} baris, ${file.charCount} karakter`;
+    const bread = file.path.split('/').join(' / ');
+    const nameEl = $('#canvasFileName');
+    nameEl.textContent = bread;
+    nameEl.title = file.path;
+    const langBadge = $('#canvasLangBadge');
+    if (langBadge) {
+      langBadge.textContent = getFileExtTag(file.path);
+      langBadge.hidden = false;
+    }
+    const kb = file.charCount >= 1024 ? `${(file.charCount / 1024).toFixed(1)} KB` : `${file.charCount} B`;
+    $('#canvasFileMeta').textContent = `${file.totalLines} baris · ${kb}`;
     $('#saveCanvasBtn').disabled = true;
     if ($('#canvasDirtyTag')) $('#canvasDirtyTag').hidden = true;
 
@@ -1517,12 +1945,16 @@ async function openFileInCanvas(relPath) {
     const gutter = $('#canvasLineGutter');
     ta.value = file.content;
     updateCodeEditorGutter(ta, gutter);
+    updateEditorCursorPos(ta);
     ta.addEventListener('input', () => {
       state.canvasDirty = true;
       $('#saveCanvasBtn').disabled = false;
       if ($('#canvasDirtyTag')) $('#canvasDirtyTag').hidden = false;
       updateCodeEditorGutter(ta, gutter);
+      updateEditorCursorPos(ta);
     });
+    ta.addEventListener('click', () => updateEditorCursorPos(ta));
+    ta.addEventListener('keyup', () => updateEditorCursorPos(ta));
     ta.addEventListener('scroll', () => {
       gutter.scrollTop = ta.scrollTop;
     });
@@ -1533,8 +1965,11 @@ async function openFileInCanvas(relPath) {
       }
     });
 
-    $$('.tree-row[data-open-file]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.openFile === file.path);
+    $$('.tree-file-row').forEach((row) => {
+      const btn = row.querySelector('[data-open-file]');
+      const active = btn?.dataset.openFile === file.path;
+      row.classList.toggle('active', active);
+      btn?.classList.toggle('active', active);
     });
 
     const subhead = drawer?.querySelector('.editor-subhead');
@@ -1550,7 +1985,41 @@ async function openFileInCanvas(relPath) {
 
 function renderCanvasProposals() {
   const box = $('#canvasProposals');
+  const summaryBar = $('#changesSummaryBar');
+  const expandBtn = $('#toggleExpandDiffsBtn');
   if (!box) return;
+
+  const totalProposals = state.proposals.length;
+  const pendingCount = state.proposals.filter((p) => p.status === 'pending').length;
+  const appliedCount = state.proposals.filter((p) => p.status === 'approved').length;
+  const uniqueFiles = new Set(state.proposals.map((p) => p.path).filter(Boolean)).size;
+  let totalAdded = 0;
+  let totalRemoved = 0;
+  for (const p of state.proposals) {
+    totalAdded += p.diff?.added ?? 0;
+    totalRemoved += p.diff?.removed ?? 0;
+  }
+
+  if (summaryBar) {
+    if (totalProposals === 0) {
+      summaryBar.hidden = true;
+    } else {
+      summaryBar.hidden = false;
+      summaryBar.innerHTML = `
+        <span>${uniqueFiles} file · ${totalProposals} riwayat</span>
+        <span class="summary-metrics">
+          <span class="diff-stat-pill add">+${totalAdded}</span>
+          <span class="diff-stat-pill del">-${totalRemoved}</span>
+          ${pendingCount > 0 ? `<span class="summary-warn">${pendingCount} menunggu</span>` : `<span>${appliedCount} aktif</span>`}
+        </span>
+      `;
+    }
+  }
+  if (expandBtn) {
+    expandBtn.hidden = totalProposals === 0 || pendingCount === totalProposals;
+    expandBtn.textContent = state.expandAllDiffs ? 'Ciutkan Semua' : 'Buka Semua';
+  }
+
   const filter = state.changesFilter || 'all';
   const filtered = state.proposals.filter((p) => {
     if (filter === 'pending') return p.status === 'pending';
@@ -1561,18 +2030,19 @@ function renderCanvasProposals() {
   const barWrap = bulkHtml ? `<div class="bulk-proposal-bar in-canvas">${bulkHtml}</div>` : '';
   if (filtered.length === 0) {
     const emptyMsg =
-      state.proposals.length === 0
+      totalProposals === 0
         ? 'Belum ada usulan atau perubahan file di percakapan ini. Gunakan mode Act untuk mengedit kode.'
         : 'Tidak ada perubahan dengan filter ini. Pilih filter Semua untuk melihat seluruh riwayat.';
     box.innerHTML = `${barWrap}<div class="empty-block"><h3>Belum ada perubahan</h3><p>${emptyMsg}</p></div>`;
     return;
   }
-  box.innerHTML = barWrap + filtered.map(renderProposalCardHtml).join('');
+  box.innerHTML = barWrap + filtered.map((p) => renderProposalCardHtml(p, { collapsibleDone: true })).join('');
 }
 
 function renderInspectorTerminal() {
   const box = $('#inspectorTerminalList');
   const countEl = $('#inspectorTerminalCount');
+  const summaryBar = $('#terminalSummaryBar');
   if (!box) return;
 
   const byId = new Map();
@@ -1586,20 +2056,51 @@ function renderInspectorTerminal() {
   }
   const list = Array.from(byId.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
-  const hasPendingCmd = list.some((c) => c.status === 'pending');
+  const pendingCnt = list.filter((c) => c.status === 'pending' || c.status === 'running').length;
+  const doneCnt = list.filter((c) => c.status === 'done').length;
+  const errCnt = list.filter((c) => c.status === 'error' || c.status === 'rejected' || c.status === 'cancelled').length;
+
   for (const el of [countEl, $('#railTerminalBadge')]) {
     if (!el) continue;
     el.textContent = String(list.length);
     el.hidden = list.length === 0;
-    el.classList.toggle('neutral', !hasPendingCmd);
+    el.classList.toggle('neutral', pendingCnt === 0);
   }
 
-  if (list.length === 0) {
-    box.innerHTML = `<div class="empty-block"><h3>Belum ada perintah terminal</h3><p>Pada mode Act, setiap perintah shell yang diajukan Nori AI (seperti npm test atau git status) beserta output-nya muncul di sini.</p></div>`;
+  if (summaryBar) {
+    if (list.length === 0) {
+      summaryBar.hidden = true;
+    } else {
+      summaryBar.hidden = false;
+      summaryBar.innerHTML = `
+        <span>${list.length} perintah</span>
+        <span class="summary-metrics">
+          ${doneCnt > 0 ? `<span class="diff-stat-pill add">${doneCnt} sukses</span>` : ''}
+          ${errCnt > 0 ? `<span class="diff-stat-pill del">${errCnt} gagal</span>` : ''}
+          ${pendingCnt > 0 ? `<span class="summary-warn">${pendingCnt} menunggu</span>` : ''}
+        </span>
+      `;
+    }
+  }
+
+  const filter = state.terminalFilter || 'all';
+  const filtered = list.filter((c) => {
+    if (filter === 'pending') return c.status === 'pending' || c.status === 'running';
+    if (filter === 'done') return c.status === 'done';
+    if (filter === 'error') return c.status === 'error' || c.status === 'rejected' || c.status === 'cancelled';
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    const emptyMsg =
+      list.length === 0
+        ? 'Pada mode Act, setiap perintah shell yang diajukan Nori AI (seperti npm test atau git status) beserta output-nya muncul di sini.'
+        : 'Tidak ada perintah dengan status filter ini.';
+    box.innerHTML = `<div class="empty-block"><h3>Belum ada perintah terminal</h3><p>${emptyMsg}</p></div>`;
     return;
   }
 
-  box.innerHTML = list.map(renderCommandCardHtml).join('');
+  box.innerHTML = filtered.map(renderCommandCardHtml).join('');
 }
 
 async function resolveAllProposals(action) {
@@ -2241,7 +2742,49 @@ function bindEvents() {
     });
   });
 
+  $('#toggleExpandDiffsBtn').addEventListener('click', () => {
+    state.expandAllDiffs = !state.expandAllDiffs;
+    renderCanvasProposals();
+  });
+
+  $$('#terminalFilterGroup .filter-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.terminalFilter = btn.dataset.terminalFilter || 'all';
+      $$('#terminalFilterGroup .filter-chip').forEach((el) => {
+        const active = el.dataset.terminalFilter === state.terminalFilter;
+        el.classList.toggle('active', active);
+        el.setAttribute('aria-pressed', String(active));
+      });
+      syncAllSlidingPills();
+      renderInspectorTerminal();
+    });
+  });
+
   $('#filesFilterInput').addEventListener('input', renderWorkspaceTreeList);
+  $('#toggleCollapseDirsBtn').addEventListener('click', () => {
+    const dirs = (state.workspaceTreeItems || []).filter((i) => i.type === 'dir').map((i) => i.path);
+    if (dirs.length === 0) return;
+    if (state.collapsedDirs.size > 0) {
+      state.collapsedDirs.clear();
+      $('#toggleCollapseDirsBtn').title = 'Ciutkan semua folder';
+    } else {
+      dirs.forEach((d) => state.collapsedDirs.add(d));
+      $('#toggleCollapseDirsBtn').title = 'Buka semua folder';
+    }
+    renderWorkspaceTreeList();
+  });
+  $('#toggleFocusEditorBtn').addEventListener('click', () => setEditorFocused(!state.editorFocused));
+  $('#mentionOpenFileBtn').addEventListener('click', () => {
+    if (state.canvasFilePath) insertFileMention(state.canvasFilePath);
+  });
+  $('#copyCanvasPathBtn').addEventListener('click', async () => {
+    if (!state.canvasFilePath) return;
+    await navigator.clipboard.writeText(state.canvasFilePath);
+    const btn = $('#copyCanvasPathBtn');
+    btn.classList.add('is-copied');
+    setTimeout(() => btn.classList.remove('is-copied'), 1200);
+    showToast(`Path ${state.canvasFilePath} disalin.`, 'ok');
+  });
   $('#closeCanvasFileBtn').addEventListener('click', closeCanvasEditor);
 
   $('#inspectorTerminalList').addEventListener('click', (e) => {
@@ -2313,15 +2856,46 @@ function bindEvents() {
 
   let searchTimer = null;
   $('#historySearchInput').addEventListener('input', (e) => {
+    const val = e.target.value.trim();
+    const clearBtn = $('#historySearchClearBtn');
+    if (clearBtn) clearBtn.hidden = val.length === 0;
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => loadChats(e.target.value.trim()), 200);
+    searchTimer = setTimeout(() => loadChats(val), 180);
+  });
+
+  $('#historySearchClearBtn')?.addEventListener('click', () => {
+    $('#historySearchInput').value = '';
+    $('#historySearchInput').focus();
+    loadChats('');
   });
 
   $('#historyList').addEventListener('click', async (e) => {
+    if (e.target.closest('[data-clear-history-search]')) {
+      $('#historySearchInput').value = '';
+      $('#historySearchInput').focus();
+      await loadChats('');
+      return;
+    }
+    if (e.target.closest('[data-create-chat-empty]')) {
+      await createAndSelectChat();
+      return;
+    }
+    const renameBtn = e.target.closest('[data-rename-chat]');
+    if (renameBtn) {
+      const id = renameBtn.dataset.renameChat;
+      const row = renameBtn.closest('.history-item');
+      startInlineChatRename(id, row);
+      return;
+    }
     const delBtn = e.target.closest('[data-delete-chat]');
     if (delBtn) {
       const id = delBtn.dataset.deleteChat;
+      const row = delBtn.closest('.history-item');
       try {
+        if (row && !prefersReducedMotion()) {
+          row.classList.add('is-removing');
+          await new Promise((r) => setTimeout(r, 170));
+        }
         await apiJson(`/api/chats/${id}`, { method: 'DELETE' });
         await loadChats($('#historySearchInput').value.trim());
         if (state.activeChatId === id) {
@@ -2330,12 +2904,13 @@ function bindEvents() {
         }
         showToast('Percakapan dihapus.');
       } catch (err) {
+        row?.classList.remove('is-removing');
         showToast(err.message, 'err');
       }
       return;
     }
     const itemBtn = e.target.closest('[data-chat-id]');
-    if (itemBtn) {
+    if (itemBtn && !itemBtn.closest('.history-item.is-renaming')) {
       await selectChat(itemBtn.dataset.chatId);
       setActiveView('chat');
     }
@@ -2612,6 +3187,14 @@ function bindEvents() {
       return;
     }
 
+    if (e.target.closest('[data-continue-msg]')) {
+      sendMessage({
+        content:
+          'Lanjutkan persis dari bagian terakhir yang terhenti atau terpotong tanpa mengulang bagian yang sudah selesai.'
+      });
+      return;
+    }
+
     const jumpBtn = e.target.closest('[data-jump-file]');
     if (jumpBtn) {
       jumpToFileInInspector(jumpBtn.dataset.jumpFile);
@@ -2651,6 +3234,19 @@ function bindEvents() {
   // File & Canvas view events
   $('#refreshTreeBtn').addEventListener('click', loadWorkspaceTree);
   $('#filesTreeList').addEventListener('click', (e) => {
+    const dirBtn = e.target.closest('[data-toggle-dir]');
+    if (dirBtn) {
+      const dirPath = dirBtn.dataset.toggleDir;
+      if (state.collapsedDirs.has(dirPath)) state.collapsedDirs.delete(dirPath);
+      else state.collapsedDirs.add(dirPath);
+      renderWorkspaceTreeList();
+      return;
+    }
+    const mentionBtn = e.target.closest('[data-mention-file]');
+    if (mentionBtn) {
+      insertFileMention(mentionBtn.dataset.mentionFile);
+      return;
+    }
     const row = e.target.closest('[data-open-file]');
     if (row) openFileInCanvas(row.dataset.openFile);
   });
@@ -2658,6 +3254,7 @@ function bindEvents() {
   $('#canvasProposals').addEventListener('click', (e) => {
     const jumpBtn = e.target.closest('[data-jump-file]');
     if (jumpBtn) {
+      e.preventDefault();
       jumpToFileInInspector(jumpBtn.dataset.jumpFile);
       return;
     }
@@ -2667,11 +3264,22 @@ function bindEvents() {
       return;
     }
     const approveBtn = e.target.closest('[data-approve-proposal]');
-    if (approveBtn) resolveProposal(approveBtn.dataset.approveProposal, 'approve');
+    if (approveBtn) {
+      e.preventDefault();
+      resolveProposal(approveBtn.dataset.approveProposal, 'approve');
+      return;
+    }
     const rejectBtn = e.target.closest('[data-reject-proposal]');
-    if (rejectBtn) resolveProposal(rejectBtn.dataset.rejectProposal, 'reject');
+    if (rejectBtn) {
+      e.preventDefault();
+      resolveProposal(rejectBtn.dataset.rejectProposal, 'reject');
+      return;
+    }
     const undoBtn = e.target.closest('[data-undo-proposal]');
-    if (undoBtn) resolveProposal(undoBtn.dataset.undoProposal, 'undo');
+    if (undoBtn) {
+      e.preventDefault();
+      resolveProposal(undoBtn.dataset.undoProposal, 'undo');
+    }
   });
 
   // Runtime & GPU view events
@@ -2874,8 +3482,45 @@ function startPolling() {
   }, 3000);
 }
 
+function setBootStatus(text) {
+  const el = $('#bootStatusText');
+  if (el) el.textContent = text;
+}
+
+function dismissBootSplash(startedAt) {
+  const splash = $('#appBootSplash');
+  const shell = $('#appShell');
+  const inDesktopHost = Boolean(window.chrome?.webview);
+  const minDwell = prefersReducedMotion() ? 0 : inDesktopHost ? 180 : 380;
+  const elapsed = Date.now() - startedAt;
+  const waitMs = Math.max(0, minDwell - elapsed);
+
+  setTimeout(() => {
+    if (shell) {
+      shell.classList.remove('studio-entering');
+      if (!prefersReducedMotion()) {
+        shell.classList.add('studio-ready');
+        setTimeout(() => shell.classList.remove('studio-ready'), 620);
+      }
+    }
+    if (splash && !splash.hidden) {
+      if (prefersReducedMotion()) {
+        splash.hidden = true;
+      } else {
+        splash.classList.add('is-leaving');
+        setTimeout(() => {
+          splash.hidden = true;
+          splash.classList.remove('is-leaving');
+        }, 340);
+      }
+    }
+    syncAllSlidingPills();
+  }, waitMs);
+}
+
 // --- Init ---
 async function init() {
+  const bootStartedAt = Date.now();
   const savedTheme = localStorage.getItem('nori_theme');
   applyTheme(savedTheme || 'dark', false);
 
@@ -2899,6 +3544,7 @@ async function init() {
   initInteractiveEffects();
 
   try {
+    setBootStatus('Menghubungkan mesin lokal...');
     const [health, models] = await Promise.all([apiJson('/api/health'), apiJson('/api/models')]);
     state.runtime = health.runtime;
     state.gpu = health.gpu;
@@ -2913,14 +3559,18 @@ async function init() {
     populateRuntimeForm();
     renderModelsUi();
 
+    setBootStatus('Memuat sesi dan workspace...');
     await loadChats();
     if (state.chats.length > 0) {
       await selectChat(state.chats[0].id);
     } else {
       await createAndSelectChat();
     }
+    setBootStatus('Siap');
   } catch (err) {
     showToast(`Gagal memuat aplikasi: ${err.message}`, 'err');
+  } finally {
+    dismissBootSplash(bootStartedAt);
   }
 
   startPolling();

@@ -250,6 +250,7 @@ export function createApp({ rootDir = ROOT_DIR, dbPath = path.join(ROOT_DIR, 'da
         const chatId = msgMatch[1];
         const body = await readJsonBody(req);
 
+        res.setTimeout(0);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -258,27 +259,42 @@ export function createApp({ rootDir = ROOT_DIR, dbPath = path.join(ROOT_DIR, 'da
         });
 
         const sendEvent = (event, data) => {
-          if (res.writableEnded) return;
+          if (res.writableEnded || res.destroyed) return;
           res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
         };
 
-        req.on('close', () => {
+        const heartbeat = setInterval(() => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(': ping\n\n');
+          }
+        }, 15000);
+        heartbeat.unref?.();
+
+        // Use res.on('close') instead of req.on('close') so finishing the request body never aborts the SSE stream
+        res.on('close', () => {
+          clearInterval(heartbeat);
           if (!res.writableEnded) agent.abortChat(chatId);
         });
 
-        await agent.runChatTurn({
-          chatId,
-          userText: body.content,
-          attachments: Array.isArray(body.attachments) ? body.attachments : [],
-          enableThinking: body.enableThinking !== false,
-          enableWeb: Boolean(body.enableWeb),
-          conciseMode: Boolean(body.conciseMode),
-          autoApply: Boolean(body.autoApply),
-          agentMode: body.agentMode === 'plan' ? 'plan' : 'act',
-          regenerate: Boolean(body.regenerate),
-          sendEvent
-        });
-        if (!res.writableEnded) res.end();
+        try {
+          await agent.runChatTurn({
+            chatId,
+            userText: body.content,
+            attachments: Array.isArray(body.attachments) ? body.attachments : [],
+            enableThinking: body.enableThinking !== false,
+            enableWeb: Boolean(body.enableWeb),
+            conciseMode: Boolean(body.conciseMode),
+            autoApply: Boolean(body.autoApply),
+            agentMode: body.agentMode === 'plan' ? 'plan' : 'act',
+            regenerate: Boolean(body.regenerate),
+            sendEvent
+          });
+        } catch (turnErr) {
+          sendEvent('error', { message: turnErr.message || 'Terjadi kesalahan saat memproses giliran agent.' });
+        } finally {
+          clearInterval(heartbeat);
+          if (!res.writableEnded) res.end();
+        }
         return;
       }
 
@@ -377,6 +393,9 @@ export function createApp({ rootDir = ROOT_DIR, dbPath = path.join(ROOT_DIR, 'da
       }
     }
   });
+
+  // Disable Node's 5-minute default requestTimeout so multi-round SSE turns and command approval waits never drop silently
+  server.requestTimeout = 0;
 
   async function close() {
     await runtime.stop();

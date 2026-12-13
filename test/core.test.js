@@ -1,4 +1,5 @@
 import http from 'node:http';
+import net from 'node:net';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -20,14 +21,18 @@ import {
 import {
   createThinkTagParser,
   estimateContextUsage,
+  estimateToolsTokens,
   estimateApiMessagesTokens,
   detectRepetitionLoop,
   collapseRepeatedText,
+  extractFallbackXmlToolCalls,
+  formatRuntimeCrashDiagnostic,
   sanitizeToolCallArgs,
   trimApiMessagesForContext,
   deriveChatTitle,
   createAgentService
 } from '../src/agent.js';
+import { createRuntimeManager } from '../src/runtime.js';
 import { createApp } from '../src/server.js';
 
 test('resolveSafePath blocks path traversal outside workspace', () => {
@@ -1225,6 +1230,99 @@ test('streaming repetition loop circuit-breaker aborts runaway Qwen loop, sets p
   }
 });
 
+test('auto-compact triggers automatically at >= 80% CTX before new turn while preserving proposals and Undo', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nori-autocompact-'));
+  const file = path.join(tmp, 'note.txt');
+  fs.writeFileSync(file, 'awal\n', 'utf8');
+
+  let compactRequests = 0;
+  let chatRequests = 0;
+  const mockLlm = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (!payload.stream) {
+        compactRequests++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: 'Ringkasan padat: file note.txt sudah dibahas.' } }]
+          })
+        );
+        return;
+      }
+      chatRequests++;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Siap lanjut dengan konteks segar.' }, finish_reason: 'stop' }] })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+
+  await new Promise((resolve) => mockLlm.listen(0, '127.0.0.1', resolve));
+  const { port } = mockLlm.address();
+
+  const db = createDb(':memory:');
+  try {
+    const chat = db.createChat({ title: 'Auto Compact', workspacePath: tmp });
+    const proposals = createProposalStore({ db });
+    const prop = proposals.createEdit({
+      chatId: chat.id,
+      workspaceDir: tmp,
+      relativePath: 'note.txt',
+      target: 'awal',
+      replacement: 'berubah'
+    });
+    proposals.approve(prop.id);
+
+    // Seed 6 long messages to push context above 80% of a 2048-token ctxSize
+    for (let i = 0; i < 3; i++) {
+      db.addMessage({ chatId: chat.id, role: 'user', content: `Permintaan ${i}: ` + 'a'.repeat(1200) });
+      db.addMessage({ chatId: chat.id, role: 'assistant', content: `Jawaban ${i}: ` + 'b'.repeat(1200) });
+    }
+
+    const runtime = {
+      getActiveInferenceTarget: () => ({
+        provider: 'llama-server',
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: '',
+        model: 'mock-qwen',
+        ctxSize: 2048,
+        hasVision: false,
+        settings: db.getSettings()
+      })
+    };
+    const agent = createAgentService({ db, runtime, proposals });
+    const events = [];
+
+    await agent.runChatTurn({
+      chatId: chat.id,
+      userText: 'Lanjutkan sekarang',
+      sendEvent: (ev, data) => events.push({ ev, data })
+    });
+
+    assert.equal(compactRequests, 1);
+    assert.equal(chatRequests, 1);
+    const compactedEv = events.find((e) => e.ev === 'chat_compacted');
+    assert.ok(compactedEv);
+    assert.ok(compactedEv.data.beforePercent >= 80);
+    assert.ok(compactedEv.data.contextUsage.percent < compactedEv.data.beforePercent);
+
+    // Messages compacted cleanly and Undo proposal remains intact
+    const finalMsgs = db.getMessages(chat.id);
+    assert.match(finalMsgs[0].content, /Ringkasan percakapan sebelumnya/);
+    assert.equal(proposals.list(chat.id).length, 1);
+    proposals.undo(prop.id);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'awal\n');
+  } finally {
+    db.close();
+    mockLlm.closeAllConnections?.();
+    await new Promise((resolve) => mockLlm.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('HTTP API routes respond cleanly end-to-end', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nori-http-'));
   const app = createApp({ rootDir: tmp, dbPath: ':memory:' });
@@ -1257,8 +1355,376 @@ test('HTTP API routes respond cleanly end-to-end', async () => {
       body: JSON.stringify({ url: 'https://example.com/evil.gguf' })
     });
     assert.equal(badDl.status, 400);
+
+    // SSE server disables 5-min requestTimeout and reports pre-stream runtime errors as SSE error events
+    assert.equal(app.server.requestTimeout, 0);
+    const sseText = await fetch(`${base}/api/chats/${created.id}/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'Halo' })
+    }).then((r) => r.text());
+    assert.match(sseText, /event: error/);
+    assert.match(sseText, /llama-server belum berjalan/);
   } finally {
     await app.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('transient 503 retry, mid-stream stall watchdog, partial progress save, and VRAM crash diagnostic work', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nori-resilience-'));
+  fs.writeFileSync(path.join(tmp, 'item.txt'), 'isi berkas\n', 'utf8');
+
+  let mode = 'retry503';
+  let callCount = 0;
+  const mockLlm = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      callCount++;
+      if (mode === 'retry503' && callCount === 1) {
+        res.writeHead(503, { 'Content-Type': 'text/plain' });
+        res.end('Service temporarily busy');
+        return;
+      }
+      if (mode === 'retry503') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Pulih setelah retry.' }, finish_reason: 'stop' }] })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      if (mode === 'partial_round2') {
+        if (callCount === 1) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Progres ronde 1 tersimpan.' } }] })}\n\n`);
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      { index: 0, id: 'r1', function: { name: 'read_file', arguments: JSON.stringify({ path: 'item.txt' }) } }
+                    ]
+                  },
+                  finish_reason: 'tool_calls'
+                }
+              ]
+            })}\n\n`
+          );
+          res.write('data: [DONE]\n\n');
+          res.end();
+        } else {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end('{"error":"upstream failed"}');
+        }
+        return;
+      }
+      if (mode === 'stall') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Sebagian sebelum macet.' } }] })}\n\n`);
+        // Intentionally never end or write again to trigger chunkIdleTimeoutMs
+      }
+    });
+  });
+
+  await new Promise((resolve) => mockLlm.listen(0, '127.0.0.1', resolve));
+  const { port } = mockLlm.address();
+
+  const db = createDb(':memory:');
+  try {
+    const chat = db.createChat({ title: 'Resilience Test', workspacePath: tmp });
+    const proposals = createProposalStore({ db });
+    const runtime = {
+      getActiveInferenceTarget: () => ({
+        provider: 'external',
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: '',
+        model: 'mock-model',
+        ctxSize: 8192,
+        hasVision: false,
+        settings: db.getSettings()
+      })
+    };
+    const agent = createAgentService({ db, runtime, proposals });
+
+    // 1. Transient HTTP 503 recovers automatically via 1x retry
+    const ev1 = [];
+    await agent.runChatTurn({
+      chatId: chat.id,
+      userText: 'Coba retry',
+      retryDelayMs: 10,
+      sendEvent: (ev, data) => ev1.push({ ev, data })
+    });
+    assert.equal(callCount, 2);
+    assert.equal(ev1.some((e) => e.ev === 'error'), false);
+    assert.equal(db.getMessages(chat.id).at(-1).content, 'Pulih setelah retry.');
+
+    // 2. Round 2 failure preserves Round 1 content + toolEvents in SQLite and emits partialMessage
+    mode = 'partial_round2';
+    callCount = 0;
+    const ev2 = [];
+    await agent.runChatTurn({
+      chatId: chat.id,
+      userText: 'Baca item lalu gagal',
+      retryDelayMs: 10,
+      sendEvent: (ev, data) => ev2.push({ ev, data })
+    });
+    const errEv2 = ev2.find((e) => e.ev === 'error');
+    assert.ok(errEv2?.data?.partialMessage);
+    assert.equal(errEv2.data.partialMessage.metrics.interrupted, true);
+    assert.equal(errEv2.data.partialMessage.toolEvents.length, 1);
+    assert.match(errEv2.data.partialMessage.content, /Progres ronde 1 tersimpan/);
+
+    // 3. Mid-stream chunk stall triggers watchdog quickly and preserves already-streamed content
+    mode = 'stall';
+    callCount = 0;
+    const ev3 = [];
+    await agent.runChatTurn({
+      chatId: chat.id,
+      userText: 'Tes stall',
+      chunkIdleTimeoutMs: 120,
+      retryDelayMs: 10,
+      sendEvent: (ev, data) => ev3.push({ ev, data })
+    });
+    const errEv3 = ev3.find((e) => e.ev === 'error');
+    assert.ok(errEv3);
+    assert.match(errEv3.data.message, /Stream model macet/);
+    assert.match(errEv3.data.partialMessage?.content || '', /Sebagian sebelum macet/);
+
+    // 4. VRAM OOM crash diagnostic translates raw socket error into actionable GPU guidance
+    const diag = formatRuntimeCrashDiagnostic(
+      new Error('socket hang up'),
+      { provider: 'llama-server' },
+      {
+        getStatus: () => ({
+          state: 'error',
+          lastError: 'llama-server berhenti (kode 1)',
+          logs: ['[12:00:00] ggml_cuda_op_mul_mat: CUDA error: out of memory']
+        })
+      }
+    );
+    assert.match(diag, /VRAM\/memori GPU tidak cukup/);
+  } finally {
+    db.close();
+    mockLlm.closeAllConnections?.();
+    await new Promise((resolve) => mockLlm.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('tool schema token budget, HTTP 400 n_ctx auto-recovery, finish_reason length continuation, XML fallback, and think-loop retry work', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nori-parsers-'));
+  fs.writeFileSync(path.join(tmp, 'info.txt'), 'kode_rahasia = 777\n', 'utf8');
+
+  // 1. Tool overhead is counted in token estimation & code fences tolerate legitimate repetition
+  const defs = getOpenAiToolDefinitions({ hasWorkspace: true, enableWeb: true, agentMode: 'act' });
+  const toolsTok = estimateToolsTokens(defs);
+  assert.ok(toolsTok > 1000, `expected >1000 tool tokens, got ${toolsTok}`);
+  const sampleMsgs = [{ role: 'user', content: 'Halo' }];
+  assert.equal(estimateApiMessagesTokens(sampleMsgs, defs), estimateApiMessagesTokens(sampleMsgs) + toolsTok);
+
+  const codeLine = '  <Button Style="{StaticResource ActionButton}" Content="Test" />';
+  assert.equal(detectRepetitionLoop(`\`\`\`xml\n${Array(5).fill(codeLine).join('\n')}`), false);
+  assert.equal(detectRepetitionLoop(Array(4).fill(codeLine).join('\n')), true);
+
+  // 2. XML fallback parser handles both Qwen3 <function=...> and JSON-in-XML safely
+  const parsedXml = extractFallbackXmlToolCalls(
+    'Membaca file:\n<tool_call>\n<function=read_file>\n<parameter=path>\ninfo.txt\n</parameter>\n<parameter=start_line>\n1\n</parameter>\n</function>\n</tool_call>',
+    ['read_file']
+  );
+  assert.equal(parsedXml.toolCalls.length, 1);
+  assert.equal(parsedXml.toolCalls[0].function.name, 'read_file');
+  assert.deepEqual(JSON.parse(parsedXml.toolCalls[0].function.arguments), { path: 'info.txt', start_line: 1 });
+  assert.equal(parsedXml.cleanedContent.includes('<tool_call>'), false);
+
+  let scenario = 'ctx400';
+  let step = 0;
+  let observedPayloadLengths = [];
+  let observedReadResult = '';
+  let observedEnableThinking = [];
+
+  const mockLlm = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      step++;
+      if (scenario === 'ctx400') {
+        observedPayloadLengths.push(JSON.stringify(payload.messages).length);
+        if (step === 1) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'request exceeds the available context size (n_ctx)' } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Muat setelah dipangkas.' }, finish_reason: 'stop' }] })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      if (scenario === 'length_continue') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (step === 1) {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Bagian satu ' }, finish_reason: 'length' }] })}\n\n`);
+        } else {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'bersambung.' }, finish_reason: 'length' }] })}\n\n`);
+        }
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      if (scenario === 'xml_tool') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (step === 1) {
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    content:
+                      'Saya cek dulu:\n<tool_call>\n<function=read_file>\n<parameter=path>\ninfo.txt\n</parameter>\n</function>\n</tool_call>'
+                  },
+                  finish_reason: 'stop'
+                }
+              ]
+            })}\n\n`
+          );
+        } else {
+          const lastTool = payload.messages.filter((m) => m.role === 'tool').at(-1);
+          observedReadResult = lastTool ? lastTool.content : '';
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Kodenya 777.' }, finish_reason: 'stop' }] })}\n\n`);
+        }
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      if (scenario === 'think_loop') {
+        observedEnableThinking.push(payload.chat_template_kwargs?.enable_thinking);
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (step === 1) {
+          const thinkLine = 'Saya sedang menimbang ulang langkah yang persis sama berulang kali.\n';
+          for (let i = 0; i < 8; i++) {
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: thinkLine } }] })}\n\n`);
+          }
+          res.write('data: [DONE]\n\n');
+          res.end();
+        } else {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Berhasil keluar dari loop mikir.' }, finish_reason: 'stop' }] })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => mockLlm.listen(0, '127.0.0.1', resolve));
+  const { port } = mockLlm.address();
+
+  const db = createDb(':memory:');
+  try {
+    const chat = db.createChat({ title: 'Recovery Suite', workspacePath: tmp });
+    const proposals = createProposalStore({ db });
+    const runtime = {
+      getActiveInferenceTarget: () => ({
+        provider: 'llama-server',
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: '',
+        model: 'mock-qwen',
+        ctxSize: 8192,
+        hasVision: false,
+        settings: db.getSettings()
+      })
+    };
+    const agent = createAgentService({ db, runtime, proposals });
+
+    // Seed long history that fits Attempt 1 budget but gets dropped on tighter HTTP 400 retry
+    db.addMessage({ chatId: chat.id, role: 'user', content: 'lama ' + 'x'.repeat(2200) });
+    db.addMessage({ chatId: chat.id, role: 'assistant', content: 'balas ' + 'y'.repeat(2200) });
+
+    // A. HTTP 400 context overflow triggers stricter trim + 1x retry
+    await agent.runChatTurn({
+      chatId: chat.id,
+      userText: 'Tes 400 recovery',
+      autoCompactThreshold: 0,
+      sendEvent: () => {}
+    });
+    assert.equal(step, 2);
+    assert.ok(observedPayloadLengths[1] < observedPayloadLengths[0]);
+    assert.equal(db.getMessages(chat.id).at(-1).content, 'Muat setelah dipangkas.');
+
+    // B. finish_reason=length auto-continues seamlessly (no split newline) and flags truncatedByLength if still cut
+    scenario = 'length_continue';
+    step = 0;
+    await agent.runChatTurn({
+      chatId: chat.id,
+      userText: 'Tulis panjang',
+      autoCompactThreshold: 0,
+      sendEvent: () => {}
+    });
+    const lenMsg = db.getMessages(chat.id).at(-1);
+    assert.equal(step, 2);
+    assert.equal(lenMsg.content, 'Bagian satu bersambung.');
+    assert.equal(lenMsg.metrics.truncatedByLength, true);
+
+    // C. Raw XML <tool_call> on normal round is parsed, executed, and stripped from saved content
+    scenario = 'xml_tool';
+    step = 0;
+    await agent.runChatTurn({
+      chatId: chat.id,
+      userText: 'Baca info.txt',
+      autoCompactThreshold: 0,
+      sendEvent: () => {}
+    });
+    const xmlMsg = db.getMessages(chat.id).at(-1);
+    assert.equal(step, 2);
+    assert.match(observedReadResult, /kode_rahasia = 777/);
+    assert.equal(xmlMsg.content.includes('<tool_call>'), false);
+    assert.match(xmlMsg.content, /Kodenya 777/);
+
+    // D. Repetition loop inside <think> retries once with enable_thinking=false and completes cleanly
+    scenario = 'think_loop';
+    step = 0;
+    await agent.runChatTurn({
+      chatId: chat.id,
+      userText: 'Jawab langsung',
+      autoCompactThreshold: 0,
+      enableThinking: true,
+      sendEvent: () => {}
+    });
+    assert.deepEqual(observedEnableThinking, [true, false]);
+    assert.equal(db.getMessages(chat.id).at(-1).content, 'Berhasil keluar dari loop mikir.');
+  } finally {
+    db.close();
+    mockLlm.closeAllConnections?.();
+    await new Promise((resolve) => mockLlm.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('runtime.start rejects occupied llama-server port before spawning', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nori-port-'));
+  fs.mkdirSync(path.join(tmp, 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(tmp, 'models'), { recursive: true });
+  const fakeBin = path.join(tmp, 'bin', 'llama-server.exe');
+  const fakeModel = path.join(tmp, 'models', 'dummy.gguf');
+  fs.writeFileSync(fakeBin, 'stub', 'utf8');
+  fs.writeFileSync(fakeModel, 'stub', 'utf8');
+
+  const blocker = net.createServer();
+  await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+  const { port } = blocker.address();
+
+  const db = createDb(':memory:');
+  try {
+    const runtime = createRuntimeManager({ rootDir: tmp, db });
+    await assert.rejects(
+      () => runtime.start({ provider: 'llama-server', modelPath: fakeModel, llamaHost: '127.0.0.1', llamaPort: port }),
+      /sudah dipakai proses lain/
+    );
+  } finally {
+    db.close();
+    await new Promise((resolve) => blocker.close(() => resolve()));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
