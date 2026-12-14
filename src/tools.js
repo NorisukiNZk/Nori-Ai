@@ -1166,47 +1166,452 @@ export function createCommandGate() {
   };
 }
 
-export async function runWebSearch(query, maxResults = 5) {
-  const q = String(query || '').trim();
-  if (!q) throw new Error('Kata kunci pencarian web kosong.');
-  const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`;
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) NoriAI/1.0'
-    },
-    signal: AbortSignal.timeout(12000)
+const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) NoriAI/1.0';
+const WIKI_STOP_WORDS = new Set([
+  'wiki',
+  'fandom',
+  'reddit',
+  'forum',
+  'site',
+  'overview',
+  'summary',
+  'all',
+  'games',
+  'game',
+  'guide',
+  'explained',
+  'history',
+  'timeline',
+  'settings',
+  'setting',
+  'lore',
+  'details',
+  'info',
+  'information',
+  'what',
+  'is',
+  'are',
+  'how',
+  'to',
+  'the',
+  'of',
+  'in',
+  'for',
+  'and',
+  'latest',
+  'news',
+  'today',
+  'apa',
+  'itu',
+  'cara',
+  'lengkap',
+  'ringkasan',
+  'sejarah',
+  'cerita',
+  'terbaru',
+  'hari',
+  'ini',
+  'dan',
+  'di',
+  'yang',
+  'untuk'
+]);
+
+function decodeHtmlAndXml(str) {
+  return String(str || '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&#x27;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#(\d+);/g, (_, num) => String.fromCharCode(Number(num)))
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function looksIndonesianQuery(query) {
+  return /\b(apa|bagaimana|berapa|kapan|siapa|mengapa|cara|terbaru|hari ini|harga|cuaca|adalah|dengan|untuk|dari|yang|di|ke|indonesia)\b/i.test(
+    query
+  );
+}
+
+function buildRelaxedQueries(query) {
+  const clean = String(query || '').trim();
+  const tokens = clean
+    .replace(/[^\p{L}\p{N}\s.-]/gu, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length > 1);
+  const filtered = tokens.filter((w) => !WIKI_STOP_WORDS.has(w.toLowerCase()));
+  const raw = [
+    filtered.slice(0, 4).join(' '),
+    filtered.slice(0, 3).join(' '),
+    filtered.slice(0, 2).join(' '),
+    tokens.slice(0, 2).join(' ')
+  ];
+  const unique = [];
+  for (const cand of raw) {
+    const trimmed = cand.trim();
+    if (trimmed && !unique.includes(trimmed)) unique.push(trimmed);
+  }
+  return unique.length > 0 ? unique : [clean];
+}
+
+function buildWikipediaCoreQuery(query) {
+  return buildRelaxedQueries(query)[0];
+}
+
+function buildSearchSignal(parentSignal, timeoutMs = 10000) {
+  const timer = AbortSignal.timeout(timeoutMs);
+  return parentSignal ? AbortSignal.any([parentSignal, timer]) : timer;
+}
+
+async function fetchGoogleNewsRssOnce(query, maxResults, { fetchImpl = fetch, signal, isId } = {}) {
+  const locale = isId ? 'hl=id&gl=ID&ceid=ID:id' : 'hl=en-US&gl=US&ceid=US:en';
+  const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&${locale}`;
+  const res = await fetchImpl(url, {
+    headers: { 'User-Agent': WEB_UA, Accept: 'application/rss+xml, application/xml, text/xml' },
+    signal: buildSearchSignal(signal, 9000)
+  });
+  if (!res.ok) throw new Error(`Google News RSS HTTP ${res.status}`);
+  const xml = await res.text();
+  const items = [];
+  const itemRe = /<item>([\s\S]*?)<\/item>/gi;
+  let match;
+  while ((match = itemRe.exec(xml)) !== null && items.length < maxResults) {
+    const block = match[1];
+    const rawTitle = block.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || '';
+    const rawLink = block.match(/<link>([\s\S]*?)<\/link>/i)?.[1] || '';
+    const rawSource = block.match(/<source[^>]*>([\s\S]*?)<\/source>/i)?.[1] || '';
+    const rawDate = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1] || '';
+    const rawDesc = block.match(/<description>([\s\S]*?)<\/description>/i)?.[1] || '';
+
+    const title = decodeHtmlAndXml(rawTitle);
+    const link = decodeHtmlAndXml(rawLink);
+    const source = decodeHtmlAndXml(rawSource);
+    const pubDate = decodeHtmlAndXml(rawDate).replace(/\s+\+\d{4}$|\s+GMT$/i, '');
+    const desc = decodeHtmlAndXml(rawDesc);
+    const snippetParts = [desc && desc !== title ? desc : '', source ? `Sumber: ${source}` : '', pubDate].filter(Boolean);
+    if (title) {
+      items.push({
+        title,
+        url: link,
+        snippet: snippetParts.join(' | ').slice(0, 320),
+        source: 'Google News'
+      });
+    }
+  }
+  return items;
+}
+
+async function searchGoogleNewsRss(query, maxResults, opts = {}) {
+  const isId = looksIndonesianQuery(query);
+  const attempts = [query, ...buildRelaxedQueries(query)].filter((v, i, a) => v && a.indexOf(v) === i).slice(0, 3);
+  for (const cand of attempts) {
+    const items = await fetchGoogleNewsRssOnce(cand, maxResults, { ...opts, isId });
+    if (items.length > 0) return items;
+  }
+  return [];
+}
+
+async function queryWikipediaHost(host, coreQuery, maxResults, { fetchImpl = fetch, signal } = {}) {
+  const searchUrl = `https://${host}/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(coreQuery)}&srlimit=${maxResults}&format=json`;
+  const res = await fetchImpl(searchUrl, {
+    headers: { 'User-Agent': 'NoriAI/1.0 (local desktop assistant)' },
+    signal: buildSearchSignal(signal, 8000)
+  });
+  if (!res.ok) throw new Error(`Wikipedia API HTTP ${res.status}`);
+  const data = await res.json();
+  const hits = Array.isArray(data?.query?.search) ? data.query.search : [];
+  if (hits.length === 0) return [];
+
+  // Enrich top 3 Wikipedia hits with full intro summaries for richer factual answers
+  const topIds = hits.slice(0, 3).map((h) => h.pageid).filter(Boolean);
+  const extractsById = new Map();
+  if (topIds.length > 0) {
+    try {
+      const extUrl = `https://${host}/w/api.php?action=query&pageids=${topIds.join('|')}&prop=extracts|info&exintro=1&explaintext=1&exchars=650&inprop=url&format=json`;
+      const extRes = await fetchImpl(extUrl, {
+        headers: { 'User-Agent': 'NoriAI/1.0 (local desktop assistant)' },
+        signal: buildSearchSignal(signal, 6000)
+      });
+      if (extRes.ok) {
+        const extData = await extRes.json();
+        for (const p of Object.values(extData?.query?.pages || {})) {
+          extractsById.set(p.pageid, {
+            extract: String(p.extract || '').replace(/\s+/g, ' ').trim(),
+            url: p.fullurl || ''
+          });
+        }
+      }
+    } catch {}
+  }
+
+  return hits.slice(0, maxResults).map((h) => {
+    const rich = extractsById.get(h.pageid);
+    const fallbackUrl = `https://${host}/wiki/${encodeURIComponent(String(h.title || '').replace(/\s+/g, '_'))}`;
+    return {
+      title: String(h.title || '').trim(),
+      url: rich?.url || fallbackUrl,
+      snippet: (rich?.extract || decodeHtmlAndXml(h.snippet)).slice(0, 650),
+      source: host.startsWith('id.') ? 'Wikipedia ID' : 'Wikipedia'
+    };
+  });
+}
+
+async function searchWikipedia(query, maxResults, opts = {}) {
+  const candidates = buildRelaxedQueries(query).slice(0, 3);
+  const preferId = looksIndonesianQuery(query);
+  const hosts = preferId ? ['id.wikipedia.org', 'en.wikipedia.org'] : ['en.wikipedia.org'];
+  for (const host of hosts) {
+    for (const cand of candidates) {
+      const results = await queryWikipediaHost(host, cand, maxResults, opts);
+      if (results.length > 0) return results;
+    }
+  }
+  return [];
+}
+
+async function searchGoogleCse(query, maxResults, { apiKey, cx, fetchImpl = fetch, signal } = {}) {
+  const key = String(apiKey || '').trim();
+  const engineId = String(cx || '').trim();
+  if (!key || !engineId) {
+    throw new Error('Google Custom Search membutuhkan API Key dan Search Engine ID (CX) di menu Pengaturan.');
+  }
+  const num = Math.max(1, Math.min(10, Number(maxResults) || 5));
+  const url = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(key)}&cx=${encodeURIComponent(engineId)}&num=${num}&q=${encodeURIComponent(query)}`;
+  const res = await fetchImpl(url, { signal: buildSearchSignal(signal, 10000) });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Google Custom Search gagal (HTTP ${res.status}): ${txt.slice(0, 180)}`);
+  }
+  const data = await res.json();
+  return (data.items || []).slice(0, maxResults).map((item) => ({
+    title: String(item.title || '').trim(),
+    url: String(item.link || '').trim(),
+    snippet: String(item.snippet || '').replace(/\s+/g, ' ').trim(),
+    source: 'Google'
+  }));
+}
+
+async function searchSerper(query, maxResults, { apiKey, fetchImpl = fetch, signal } = {}) {
+  const key = String(apiKey || '').trim();
+  if (!key) {
+    throw new Error('Serper.dev membutuhkan API Key di menu Pengaturan.');
+  }
+  const res = await fetchImpl('https://google.serper.dev/search', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-API-KEY': key },
+    body: JSON.stringify({ q: query, num: Math.max(1, Math.min(10, Number(maxResults) || 5)) }),
+    signal: buildSearchSignal(signal, 10000)
   });
   if (!res.ok) {
-    throw new Error(`Pencarian web gagal (HTTP ${res.status}).`);
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Serper Google API gagal (HTTP ${res.status}): ${txt.slice(0, 180)}`);
   }
-  const html = await res.text();
-  const results = [];
-  const blockRe = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?(?:<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/a>|<div[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/div>)/gi;
-
-  const stripTags = (s) =>
-    String(s || '')
-      .replace(/<[^>]+>/g, '')
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"')
-      .replace(/&#x27;/g, "'")
-      .replace(/\s+/g, ' ')
-      .trim();
-
-  let match;
-  while ((match = blockRe.exec(html)) !== null && results.length < maxResults) {
-    let href = match[1];
-    try {
-      const parsed = new URL(href, 'https://duckduckgo.com');
-      const uddg = parsed.searchParams.get('uddg');
-      if (uddg) href = uddg;
-    } catch {}
-    const title = stripTags(match[2]);
-    const snippet = stripTags(match[3] || match[4] || '');
-    if (title) results.push({ title, url: href, snippet });
+  const data = await res.json();
+  const out = [];
+  if (data.answerBox?.snippet || data.answerBox?.answer) {
+    out.push({
+      title: data.answerBox.title || query,
+      url: data.answerBox.link || '',
+      snippet: String(data.answerBox.answer || data.answerBox.snippet || '').trim(),
+      source: 'Google Answer'
+    });
+  } else if (data.knowledgeGraph?.description) {
+    out.push({
+      title: data.knowledgeGraph.title || query,
+      url: data.knowledgeGraph.descriptionLink || '',
+      snippet: String(data.knowledgeGraph.description || '').trim(),
+      source: 'Google Knowledge'
+    });
   }
-  return { query: q, results };
+  for (const item of data.organic || []) {
+    if (out.length >= maxResults) break;
+    out.push({
+      title: String(item.title || '').trim(),
+      url: String(item.link || '').trim(),
+      snippet: String(item.snippet || '').replace(/\s+/g, ' ').trim(),
+      source: 'Google (Serper)'
+    });
+  }
+  return out;
+}
+
+async function searchTavily(query, maxResults, { apiKey, fetchImpl = fetch, signal } = {}) {
+  const key = String(apiKey || '').trim();
+  if (!key) {
+    throw new Error('Tavily Search membutuhkan API Key di menu Pengaturan.');
+  }
+  const res = await fetchImpl('https://api.tavily.com/search', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      api_key: key,
+      query,
+      max_results: Math.max(1, Math.min(10, Number(maxResults) || 5)),
+      search_depth: 'basic'
+    }),
+    signal: buildSearchSignal(signal, 12000)
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Tavily Search gagal (HTTP ${res.status}): ${txt.slice(0, 180)}`);
+  }
+  const data = await res.json();
+  return (data.results || []).slice(0, maxResults).map((r) => ({
+    title: String(r.title || '').trim(),
+    url: String(r.url || '').trim(),
+    snippet: String(r.content || '').replace(/\s+/g, ' ').trim().slice(0, 420),
+    source: 'Tavily'
+  }));
+}
+
+async function searchBraveApi(query, maxResults, { apiKey, fetchImpl = fetch, signal } = {}) {
+  const key = String(apiKey || '').trim();
+  if (!key) {
+    throw new Error('Brave Search API membutuhkan API Key di menu Pengaturan.');
+  }
+  const count = Math.max(1, Math.min(10, Number(maxResults) || 5));
+  const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${count}`;
+  const res = await fetchImpl(url, {
+    headers: { Accept: 'application/json', 'X-Subscription-Token': key },
+    signal: buildSearchSignal(signal, 10000)
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Brave Search API gagal (HTTP ${res.status}): ${txt.slice(0, 180)}`);
+  }
+  const data = await res.json();
+  return (data.web?.results || []).slice(0, maxResults).map((r) => ({
+    title: String(r.title || '').trim(),
+    url: String(r.url || '').trim(),
+    snippet: decodeHtmlAndXml(r.description || '').slice(0, 380),
+    source: 'Brave'
+  }));
+}
+
+async function searchSearxng(query, maxResults, { baseUrl, fetchImpl = fetch, signal } = {}) {
+  const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(cleanBase)) {
+    throw new Error('SearXNG membutuhkan Base URL http:// atau https:// yang valid di menu Pengaturan.');
+  }
+  const url = `${cleanBase}/search?q=${encodeURIComponent(query)}&format=json`;
+  const res = await fetchImpl(url, {
+    headers: { Accept: 'application/json', 'User-Agent': WEB_UA },
+    signal: buildSearchSignal(signal, 10000)
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`SearXNG gagal (HTTP ${res.status}): ${txt.slice(0, 180)}`);
+  }
+  const data = await res.json();
+  return (data.results || []).slice(0, maxResults).map((r) => ({
+    title: String(r.title || '').trim(),
+    url: String(r.url || '').trim(),
+    snippet: decodeHtmlAndXml(r.content || '').slice(0, 380),
+    source: 'SearXNG'
+  }));
+}
+
+export async function runWebSearch(query, maxResults = 5, config = {}) {
+  const q = String(query || '').trim();
+  if (!q) throw new Error('Kata kunci pencarian web kosong.');
+  const limit = Math.max(1, Math.min(10, Number(maxResults) || 5));
+  const provider = String(config.provider || 'auto').trim().toLowerCase();
+  const opts = {
+    apiKey: config.apiKey || '',
+    cx: config.cx || '',
+    baseUrl: config.baseUrl || '',
+    fetchImpl: config.fetchImpl || fetch,
+    signal: config.signal
+  };
+
+  if (provider === 'google-cse') {
+    return { query: q, provider: 'Google CSE', results: await searchGoogleCse(q, limit, opts) };
+  }
+  if (provider === 'serper') {
+    return { query: q, provider: 'Google (Serper)', results: await searchSerper(q, limit, opts) };
+  }
+  if (provider === 'tavily') {
+    return { query: q, provider: 'Tavily', results: await searchTavily(q, limit, opts) };
+  }
+  if (provider === 'brave') {
+    return { query: q, provider: 'Brave API', results: await searchBraveApi(q, limit, opts) };
+  }
+  if (provider === 'searxng') {
+    return { query: q, provider: 'SearXNG', results: await searchSearxng(q, limit, opts) };
+  }
+  if (provider === 'google-news') {
+    return { query: q, provider: 'Google News', results: await searchGoogleNewsRss(q, limit, opts) };
+  }
+  if (provider === 'wikipedia') {
+    return { query: q, provider: 'Wikipedia', results: await searchWikipedia(q, limit, opts) };
+  }
+
+  // Default 'auto': parallel Wikipedia + Google News RSS (zero API key, zero CAPTCHA, unblocked in Indonesia)
+  const [wikiSettled, newsSettled] = await Promise.allSettled([
+    searchWikipedia(q, Math.min(3, limit), opts),
+    searchGoogleNewsRss(q, limit, opts)
+  ]);
+
+  const wikiItems = wikiSettled.status === 'fulfilled' ? wikiSettled.value : [];
+  const newsItems = newsSettled.status === 'fulfilled' ? newsSettled.value : [];
+
+  if (wikiSettled.status === 'rejected' && newsSettled.status === 'rejected') {
+    const reasons = [wikiSettled.reason?.message, newsSettled.reason?.message].filter(Boolean).join('; ');
+    throw new Error(
+      `Pencarian web gagal (${reasons || 'gangguan jaringan'}). Periksa koneksi internet atau pilih provider Google/Serper/Tavily di menu Pengaturan.`
+    );
+  }
+
+  if (wikiItems.length === 0 && newsItems.length === 0) {
+    return {
+      query: q,
+      provider: 'Auto Web',
+      results: [],
+      notice: 'Tidak ditemukan hasil untuk kueri tersebut. Coba panggil web_search lagi dengan 2-4 kata kunci yang lebih singkat dan umum.'
+    };
+  }
+
+  // Prioritize Wikipedia top hits whose title matches at least one core keyword, then fill with Google News
+  const coreTerms = buildWikipediaCoreQuery(q)
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((w) => w.length >= 3);
+  const strongWiki = wikiItems.filter((item) => {
+    const low = item.title.toLowerCase();
+    return coreTerms.some((t) => low.includes(t));
+  });
+  const merged = [];
+  const seenUrls = new Set();
+  const pushUnique = (arr, cap = limit) => {
+    let added = 0;
+    for (const item of arr) {
+      if (merged.length >= limit || added >= cap) break;
+      const key = item.url || item.title;
+      if (seenUrls.has(key)) continue;
+      seenUrls.add(key);
+      merged.push(item);
+      added++;
+    }
+  };
+
+  pushUnique(strongWiki, 2);
+  pushUnique(newsItems, limit);
+  pushUnique(wikiItems, limit);
+
+  const usedSources = [];
+  if (merged.some((m) => String(m.source || '').startsWith('Wikipedia'))) usedSources.push('Wikipedia');
+  if (merged.some((m) => m.source === 'Google News')) usedSources.push('Google News');
+
+  return {
+    query: q,
+    provider: usedSources.join(' + ') || 'Auto Web',
+    results: merged
+  };
 }
 
 export function getOpenAiToolDefinitions({ hasWorkspace, enableWeb, agentMode = 'act' }) {
@@ -1369,11 +1774,14 @@ export function getOpenAiToolDefinitions({ hasWorkspace, enableWeb, agentMode = 
       type: 'function',
       function: {
         name: 'web_search',
-        description: 'Mencari informasi terbaru di web lewat DuckDuckGo.',
+        description: 'Mencari informasi terbaru atau referensi faktual di web (Google News + Wikipedia otomatis, atau Google/Serper/Tavily/Brave/SearXNG sesuai Pengaturan).',
         parameters: {
           type: 'object',
           properties: {
-            query: { type: 'string', description: 'Kata kunci pencarian.' }
+            query: {
+              type: 'string',
+              description: 'Kata kunci pencarian singkat dan padat (2-5 kata inti, hindari menumpuk terlalu banyak kata).'
+            }
           },
           required: ['query']
         }

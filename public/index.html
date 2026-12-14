@@ -723,6 +723,35 @@
                   </div>
                 </div>
 
+                <div class="field">
+                  <label for="setWebSearchProvider">Mesin Pencarian Web (saat toggle Web aktif)</label>
+                  <select id="setWebSearchProvider" class="input">
+                    <option value="auto">Otomatis tanpa API key (Google News + Wikipedia, ramah jaringan ID)</option>
+                    <option value="google-cse">Google Custom Search API (butuh API Key + Search Engine ID)</option>
+                    <option value="serper">Serper.dev: Google Search API (butuh API Key)</option>
+                    <option value="tavily">Tavily AI Search API (butuh API Key)</option>
+                    <option value="brave">Brave Search API (butuh API Key)</option>
+                    <option value="searxng">SearXNG Kustom (butuh Base URL)</option>
+                    <option value="google-news">Google News RSS saja (tanpa API key)</option>
+                    <option value="wikipedia">Wikipedia saja (tanpa API key)</option>
+                  </select>
+                </div>
+
+                <div class="form-two-col" id="webSearchCredsRow" hidden>
+                  <div class="field" id="webSearchApiKeyField" hidden>
+                    <label for="setWebSearchApiKey">API Key Pencarian Web</label>
+                    <input type="password" id="setWebSearchApiKey" class="input mono" placeholder="Masukkan API Key provider..." autocomplete="off" />
+                  </div>
+                  <div class="field" id="webSearchCxField" hidden>
+                    <label for="setWebSearchCx">Google Search Engine ID (CX)</label>
+                    <input type="text" id="setWebSearchCx" class="input mono" placeholder="Contoh: 0123456789abcdefg" autocomplete="off" />
+                  </div>
+                  <div class="field field-full" id="webSearchBaseUrlField" hidden>
+                    <label for="setWebSearchBaseUrl">Base URL Instance SearXNG</label>
+                    <input type="url" id="setWebSearchBaseUrl" class="input mono" placeholder="https://searx.contoh.org" autocomplete="off" />
+                  </div>
+                </div>
+
                 <div class="card-actions">
                   <button type="submit" class="btn btn-primary">Simpan Pengaturan</button>
                 </div>

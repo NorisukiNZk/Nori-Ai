@@ -1,5 +1,16 @@
 # Changelog Nori AI
 
+## v1.0.4
+
+Rilis peningkatan stabilitas agent mode `Act`, kompatibilitas template Jinja ketat untuk model `Qwen3.5-9B`, penjaga anti-aksi-palsu, serta perombakan pencarian web multi-provider bebas blokir.
+
+### Perbaikan & Peningkatan
+- **Mesin Pencarian Web Multi-Provider (`src/tools.js`, `src/db.js`, `public/index.html`, `public/app.js`):** Mengganti pencarian web DuckDuckGo (yang sering timeout/diblokir di jaringan Indonesia) dengan mode default `auto` tanpa API key (Wikipedia EN/ID + Google News RSS) lengkap dengan pelonggaran kueri bertahap (`buildRelaxedQueries`) dan ringkasan intro Wikipedia 650 karakter, ditambah dukungan resmi untuk **Google Custom Search API (`google-cse`)**, **Serper.dev**, **Tavily AI**, **Brave API**, **SearXNG**, `google-news`, dan `wikipedia` dari menu **Pengaturan**.
+- **Kompatibilitas Template Jinja Ketat Qwen3.5-9B / Llama-3 (`consolidateSystemMessages` di `src/agent.js`):** Menyatukan seluruh pesan `role: 'system'` (termasuk catatan pemangkasan konteks dan instruksi wrap-up ronde akhir) ke indeks `0`, serta memindahkan pesan pemulihan XML `<tool_call>` ke `role: 'user'` untuk mencegah HTTP 500 `Jinja Exception: System message must be at the beginning!`.
+- **Smart Thinking & Eksekusi Senyap Mode `Act` (`src/agent.js`, `public/app.js`):** Di mode `Act`, `<think>` otomatis hanya berjalan pada Ronde 0 dan dinonaktifkan pada ronde tool lanjutan (`round > 0`), narasi pengantar yang hampir identik antar-ronde disaring oleh `isNearDuplicateNarrative()`, riwayat `tool_calls` mengirim `content: null` untuk memutus pola meniru diri sendiri, cache baca `seenReadCalls` di-invalidasi per file yang diubah saja, dan `consecutiveToolErrors >= 3` menghentikan putaran error berulang lebih awal.
+- **Penjaga Anti-Aksi-Palsu (`detectPhantomActionClaim` + SSE `content_reset`):** Mencegat balasan teks yang mengklaim *"klik Setujui"* / *"cek tab Changes"* / *"sudah aku edit"* ketika `0` tool benar-benar dipanggil di mode `Act`, membersihkan teks palsu secara live via event `content_reset`, lalu mengarahkan model memanggil tool nyata.
+- **Pengujian:** Menambahkan 3 tes regresi baru (total 28/28 tes lulus).
+
 ## v1.0.3
 
 Rilis peningkatan besar untuk ketahanan inferensi anti-stop, Auto-Compact konteks otomatis, palet studio selaras maskot, animasi pembukaan 2-tahap, serta perombakan penuh panel Sesi Chat kiri dan Inspector kanan ke level Expressive Studio.

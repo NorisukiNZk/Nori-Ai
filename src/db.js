@@ -22,6 +22,10 @@ export const DEFAULT_SETTINGS = {
   maxTokens: 4096,
   defaultWorkspace: '',
   systemPrompt: '',
+  webSearchProvider: 'auto', // 'auto' | 'google-cse' | 'serper' | 'tavily' | 'brave' | 'searxng' | 'google-news' | 'wikipedia'
+  webSearchApiKey: '',
+  webSearchCx: '',
+  webSearchBaseUrl: '',
   theme: 'dark'
 };
 

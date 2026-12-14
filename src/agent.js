@@ -324,6 +324,21 @@ export function extractFallbackXmlToolCalls(text, allowedNames = null) {
   };
 }
 
+function consolidateSystemMessages(msgs) {
+  const sysParts = [];
+  const rest = [];
+  for (const m of msgs) {
+    if (m.role === 'system') {
+      const txt = typeof m.content === 'string' ? m.content.trim() : '';
+      if (txt) sysParts.push(txt);
+    } else {
+      rest.push(m);
+    }
+  }
+  if (sysParts.length === 0) return rest;
+  return [{ role: 'system', content: sysParts.join('\n\n') }, ...rest];
+}
+
 export function trimApiMessagesForContext(
   apiMessages,
   { ctxSize = 8192, maxTokens = 4096, tools = [], safetyFactor = 1 } = {}
@@ -335,9 +350,10 @@ export function trimApiMessagesForContext(
   const factor = Math.max(0.4, Math.min(1, Number(safetyFactor) || 1));
   const budget = Math.max(350, Math.floor(baseBudget * factor));
 
-  // Clone messages and guarantee every assistant tool_call carries valid JSON for strict Jinja parsers (llama-server)
+  // Clone messages, fold any extra system messages into index 0 (required by strict Qwen3.5/Llama3 Jinja templates),
+  // and guarantee every assistant tool_call carries valid JSON for llama-server --jinja
   let sanitizedAny = false;
-  const msgs = apiMessages.map((m) => {
+  const cloned = apiMessages.map((m) => {
     if (!Array.isArray(m.tool_calls)) return { ...m };
     const cleanCalls = m.tool_calls.map((tc) => {
       const check = sanitizeToolCallArgs(tc?.function?.arguments);
@@ -349,6 +365,7 @@ export function trimApiMessagesForContext(
     });
     return { ...m, tool_calls: cleanCalls };
   });
+  const msgs = consolidateSystemMessages(cloned);
 
   if (estimateApiMessagesTokens(msgs) <= budget) {
     return { messages: msgs, trimmed: sanitizedAny };
@@ -408,14 +425,15 @@ export function trimApiMessagesForContext(
         oldHistory.shift();
       }
       msgs.length = 0;
-      msgs.push(...head);
       if (oldHistory.length < lastUserIdx - 1) {
-        msgs.push({
-          role: 'system',
-          content: '[Sebagian riwayat percakapan lama dipangkas otomatis agar muat di batas konteks model.]'
-        });
+        const trimNote = '[Sebagian riwayat percakapan lama dipangkas otomatis agar muat di batas konteks model.]';
+        if (head[0]?.role === 'system') {
+          head[0] = { ...head[0], content: `${head[0].content}\n\n${trimNote}` };
+        } else {
+          head.unshift({ role: 'system', content: trimNote });
+        }
       }
-      msgs.push(...oldHistory, ...tail);
+      msgs.push(...head, ...oldHistory, ...tail);
     }
   }
 
@@ -432,6 +450,42 @@ export function trimApiMessagesForContext(
   }
 
   return { messages: msgs, trimmed: true };
+}
+
+function isNearDuplicateNarrative(text, priorList) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (clean.length < 45 || !Array.isArray(priorList) || priorList.length === 0) return false;
+  const toWordSet = (s) =>
+    new Set(
+      s
+        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 3)
+    );
+  const wordsA = toWordSet(clean);
+  if (wordsA.size < 5) return false;
+
+  for (const prevRaw of priorList) {
+    const prev = String(prevRaw || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (prev.length < 45) continue;
+    if (clean.slice(0, 38) === prev.slice(0, 38)) return true;
+    const wordsB = toWordSet(prev);
+    let inter = 0;
+    for (const w of wordsA) {
+      if (wordsB.has(w)) inter++;
+    }
+    const union = wordsA.size + wordsB.size - inter;
+    if (union > 0 && inter / union >= 0.55) return true;
+  }
+  return false;
+}
+
+export function detectPhantomActionClaim(text) {
+  const raw = String(text || '');
+  if (!raw.trim()) return false;
+  return /\b(?:klik|tekan|pencet)\s+[*`"]*(?:setujui|jalankan|approve|undo)[*`"]*|\b(?:cek|lihat|buka)\s+(?:tab\s+)?[*`"]*(?:changes|terminal|diff)[*`"]*|\b(?:sudah\s+(?:aku|saya)\s+(?:edit|ubah|perbaiki|bereskan|tulis|buatkan|ajukan|siapkan\s+(?:diff|usulan|perintah))|usulan\s+(?:edit|perubahan)\s+sudah\s+(?:muncul|ditampilkan|siap))\b/i.test(
+    raw
+  );
 }
 
 const MUTATING_TOOLS = new Set(['edit_file', 'propose_write_file', 'move_file', 'delete_file', 'run_command']);
@@ -460,11 +514,11 @@ function buildSystemPrompt({ settings, workspacePath, memories, conciseMode, ena
     }
   } else if (workspacePath) {
     lines.push(
-      `Folder kerja aktif: ${workspacePath}. Gunakan list_files, search_files, dan read_file sebelum menyimpulkan atau mengubah kode. Saat memakai read_file pada file panjang, baca dalam blok besar 200-300 baris sekaligus (atau cari lokasi target dengan search_files dulu), hindari membaca 50 baris per panggilan. Untuk file yang sudah ada atau panjang (>80 baris), UTAMAKAN edit_file bertahap per bagian kecil (maks ~60 baris per panggilan) daripada menulis ulang seluruh file sekaligus dengan propose_write_file agar argumen JSON tidak terpotong batas token. Gunakan propose_write_file untuk file baru atau file pendek (untuk file baru panjang, tulis kerangka dulu lalu lengkapi dengan edit_file), move_file untuk memindah/ganti nama file, delete_file untuk mengusulkan penghapusan file, dan run_command untuk menjalankan test/build/git (selalu menunggu persetujuan pengguna).`
+      `Folder kerja aktif: ${workspacePath}. Mode Act aktif: langsung eksekusi tugas atau rencana yang sudah disepakati dengan memanggil tool tanpa menulis ulang daftar rencana atau pengantar berulang ("Baik, sekarang mari kita...") di setiap langkah. DILARANG mengatakan "klik Setujui", "klik Jalankan", "cek tab Changes", atau "sudah aku edit/perbaiki" jika kamu BELUM benar-benar memanggil tool (edit_file, propose_write_file, atau run_command) di giliran ini karena kartu/pop-up di panel kanan hanya muncul saat tool dipanggil nyata. Tulis ringkasan hasil SEKALI SAJA di akhir setelah semua perubahan selesai, dan JANGAN menyuruh pengguna mengetik "lanjutkan" selama masih ada langkah yang bisa kamu kerjakan sendiri sekarang. Gunakan list_files, search_files, dan read_file sebelum mengubah kode (baca 200-300 baris sekaligus pada file panjang, bukan 50 baris per panggilan). Untuk file yang sudah ada (>80 baris), UTAMAKAN edit_file bertahap (maks ~60 baris per panggilan) dan kirim beberapa edit_file sekaligus dalam satu ronde bila lokasinya sudah dibaca. Gunakan propose_write_file untuk file baru/pendek, move_file untuk pindah/rename, delete_file untuk usulan hapus, dan run_command untuk test/build/git (selalu menunggu persetujuan pengguna).`
     );
     if (autoApply) {
       lines.push(
-        'Mode Auto-tulis aktif: edit_file, propose_write_file, dan move_file langsung disimpan ke folder kerja sehingga kamu bisa langsung membaca ulang hasilnya. delete_file dan run_command tetap memerlukan persetujuan manual pengguna.'
+        'Mode Auto-tulis aktif: edit_file, propose_write_file, dan move_file langsung tersimpan ke disk. JANGAN membaca ulang file yang baru saja sukses kamu edit kecuali ada error edit atau kamu membutuhkan baris lain yang belum dibaca. delete_file dan run_command tetap memerlukan persetujuan manual pengguna.'
       );
     }
   }
@@ -950,6 +1004,7 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
     autoApply = false,
     agentMode = 'act',
     ctxSize = 8192,
+    webSearchConfig = {},
     signal,
     sendEvent
   }) {
@@ -1198,11 +1253,15 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
     }
 
     if (name === 'web_search') {
-      const res = await runWebSearch(args.query, 5);
+      const res = await runWebSearch(args.query, 5, { ...webSearchConfig, signal });
       return {
         label: `Mencari di web: ${res.query}`,
-        detail: `${res.results.length} hasil`,
-        output: JSON.stringify(res.results)
+        detail: `${res.results.length} hasil (${res.provider || 'web'})`,
+        output: JSON.stringify({
+          provider: res.provider,
+          results: res.results,
+          ...(res.notice ? { notice: res.notice } : {})
+        })
       };
     }
 
@@ -1325,10 +1384,13 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
       const READ_TOOLS = new Set(['read_file', 'list_files', 'search_files']);
       const seenReadCalls = new Set();
       const seenPendingEdits = new Set();
+      const priorRoundNarratives = [];
       let consecutiveLoopHits = 0;
+      let consecutiveToolErrors = 0;
       let forceWrapUp = false;
       let lengthContinueCount = 0;
       let xmlRecoveryCount = 0;
+      let phantomActionRetries = 0;
       let isContinuationRound = false;
 
       for (let round = 0; round < MAX_ROUNDS; round++) {
@@ -1398,7 +1460,9 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
         let retriedCtxOverflow = false;
         let retriedThinkLoop = false;
         let activeMsgs = guarded.messages;
-        let activeThinking = Boolean(enableThinking);
+        // Smart Thinking: in Act mode with tools, think only on Round 0 so follow-up execution rounds run fast without re-deliberating the plan
+        const skipFollowUpThinking = mode === 'act' && round > 0 && tools.length > 0;
+        let activeThinking = Boolean(enableThinking) && !skipFollowUpThinking;
 
         while (true) {
           let attemptEmitted = false;
@@ -1516,9 +1580,9 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
             apiMessages.push(
               { role: 'assistant', content: stripped || '[Tag tool_call tidak lengkap]' },
               {
-                role: 'system',
+                role: 'user',
                 content:
-                  'Panggilan tool sebelumnya tidak lengkap atau tidak terbaca parser. Panggil tool yang dibutuhkan dengan format argumen yang ringkas dan valid tanpa menulis tag <tool_call> terpotong.'
+                  '[Instruksi Sistem] Panggilan tool sebelumnya tidak lengkap atau tidak terbaca parser. Panggil tool yang dibutuhkan dengan format argumen yang ringkas dan valid tanpa menulis tag <tool_call> terpotong.'
               }
             );
             continue;
@@ -1526,6 +1590,35 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
         }
 
         if (!result.toolCalls.length) {
+          // Intercept hallucinated "klik Setujui / sudah aku edit" prose when zero tools were actually invoked in Act mode
+          if (
+            mode === 'act' &&
+            !isFinalRound &&
+            roundTools.length > 0 &&
+            collectedToolEvents.length === 0 &&
+            detectPhantomActionClaim(result.content)
+          ) {
+            if (phantomActionRetries < 1 && round < MAX_ROUNDS - 1) {
+              phantomActionRetries++;
+              totalContent = totalContent.slice(0, roundContentStart);
+              sendEvent('content_reset', { content: totalContent });
+              apiMessages.push(
+                { role: 'assistant', content: result.content },
+                {
+                  role: 'user',
+                  content:
+                    '[Instruksi Sistem] Kamu belum memanggil satu pun tool (edit_file, propose_write_file, atau run_command) di giliran ini, sehingga TIDAK ADA kartu Changes atau Terminal yang muncul untuk diklik Setujui/Jalankan! Jangan berpura-pura sudah mengedit atau meminta klik Setujui. Panggil tool yang dibutuhkan SEKARANG secara nyata, atau panggil list_files / read_file terlebih dahulu jika belum memastikan nama filenya.'
+                }
+              );
+              continue;
+            }
+            const phantomNote =
+              '\n\n[Catatan sistem: Model belum memanggil tool apa pun pada giliran ini sehingga belum ada kartu baru di panel Changes/Terminal. Coba nyalakan toggle Mikir atau sebut nama file/perintah secara eksplisit.]';
+            totalContent += phantomNote;
+            sendEvent('content', { delta: phantomNote });
+            break;
+          }
+
           if (result.finishReason === 'length') {
             if (
               !isFinalRound &&
@@ -1567,9 +1660,20 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
           };
         });
 
+        // Deduplicate near-identical pre-tool chatter across rounds so 4B models do not stack repeated intros
+        const roundText = String(result.content || '').trim();
+        if (roundText) {
+          if (isNearDuplicateNarrative(roundText, priorRoundNarratives)) {
+            totalContent = totalContent.slice(0, roundContentStart);
+          } else {
+            priorRoundNarratives.push(roundText);
+          }
+        }
+
+        // Omit verbose pre-tool prose from Act tool-call history to break few-shot chatter mimicry on 4B models
         apiMessages.push({
           role: 'assistant',
-          content: result.content || null,
+          content: mode === 'act' ? null : result.content || null,
           tool_calls: sanitizedToolCalls.map((item) => item.safeTc)
         });
 
@@ -1596,6 +1700,7 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
           sendEvent('tool_start', toolEvent);
 
           if (!argCheck.valid) {
+            consecutiveToolErrors++;
             const wasTruncated = result.finishReason === 'length';
             const recoveryMsg = wasTruncated
               ? `Argumen JSON untuk ${tc.function.name} terpotong karena mencapai batas output (${result.effectiveMaxTokens} token). JANGAN menulis ulang seluruh file dalam satu panggilan tool. Pecah perubahan menjadi beberapa panggilan edit_file kecil (maks ~60 baris per panggilan), atau buat kerangka file dulu lalu lengkapi bertahap dengan edit_file.`
@@ -1614,6 +1719,7 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
                 path: argCheck.hintPath || undefined
               })
             });
+            if (consecutiveToolErrors >= 3) forceWrapUp = true;
             continue;
           }
 
@@ -1663,15 +1769,29 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
               autoApply: effectiveAutoApply,
               agentMode: mode,
               ctxSize: target.ctxSize,
+              webSearchConfig: {
+                provider: target.settings.webSearchProvider || 'auto',
+                apiKey: target.settings.webSearchApiKey || '',
+                cx: target.settings.webSearchCx || '',
+                baseUrl: target.settings.webSearchBaseUrl || ''
+              },
               signal: controller.signal,
               sendEvent
             });
             consecutiveLoopHits = 0;
+            consecutiveToolErrors = 0;
             if (READ_TOOLS.has(tc.function.name)) {
               seenReadCalls.add(canonicalKey);
             } else if (MUTATING_TOOLS.has(tc.function.name)) {
-              if (effectiveAutoApply || tc.function.name === 'run_command') {
+              if (tc.function.name === 'run_command') {
                 seenReadCalls.clear();
+              } else if (effectiveAutoApply) {
+                const touchedPath = String(execRes.filePath || argCheck.args?.path || '');
+                if (touchedPath) {
+                  for (const key of Array.from(seenReadCalls)) {
+                    if (key.includes(JSON.stringify(touchedPath))) seenReadCalls.delete(key);
+                  }
+                }
               } else if (tc.function.name === 'edit_file' || tc.function.name === 'propose_write_file') {
                 seenPendingEdits.add(canonicalKey);
               }
@@ -1697,6 +1817,7 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
               content: execRes.output
             });
           } catch (err) {
+            consecutiveToolErrors++;
             toolEvent.status = 'error';
             toolEvent.detail = err.message;
             sendEvent('tool_done', toolEvent);
@@ -1705,6 +1826,7 @@ export function createAgentService({ db, runtime, proposals, commands = createCo
               tool_call_id: tc.id,
               content: JSON.stringify({ error: err.message })
             });
+            if (consecutiveToolErrors >= 3) forceWrapUp = true;
           }
         }
       }

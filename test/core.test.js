@@ -16,6 +16,7 @@ import {
   createProposalStore,
   createCommandGate,
   getSystemInfo,
+  runWebSearch,
   getOpenAiToolDefinitions
 } from '../src/tools.js';
 import {
@@ -26,6 +27,7 @@ import {
   detectRepetitionLoop,
   collapseRepeatedText,
   extractFallbackXmlToolCalls,
+  detectPhantomActionClaim,
   formatRuntimeCrashDiagnostic,
   sanitizeToolCallArgs,
   trimApiMessagesForContext,
@@ -554,6 +556,9 @@ test('trimApiMessagesForContext compacts older tool outputs and preserves system
   assert.ok(messages.some((m) => m.role === 'tool' && m.content === 'RECENT_TOOL_3_KEEP'));
   assert.ok(messages.some((m) => m.role === 'tool' && m.content === 'RECENT_TOOL_4_KEEP'));
   assert.ok(messages.some((m) => m.role === 'tool' && m.content.includes('dipangkas')));
+  // Strict Jinja compatibility (Qwen3.5-9B / Llama-3): system role must ONLY appear at index 0
+  assert.equal(messages[0].role, 'system');
+  assert.equal(messages.slice(1).some((m) => m.role === 'system'), false);
 });
 
 test('run_command validates inputs and enforces live user approve/reject inside agent turn', async () => {
@@ -965,6 +970,12 @@ test('final round injects wrap-up notice and strips leaked raw <tool_call> tags'
           ]
         }, 'tool_calls');
       } else {
+        // Emulate strict Qwen3.5-9B Jinja rule: system message must only appear at index 0
+        if (payload.messages.slice(1).some((m) => m.role === 'system')) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { code: 500, message: 'Jinja Exception: System message must be at the beginning!' } }));
+          return;
+        }
         finalRoundToolsCount = (payload.tools || []).length;
         sawWrapUpNotice = payload.messages.some(
           (m) => m.role === 'system' && String(m.content || '').includes('Batas maksimum langkah tool')
@@ -1725,6 +1736,358 @@ test('runtime.start rejects occupied llama-server port before spawning', async (
   } finally {
     db.close();
     await new Promise((resolve) => blocker.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('runWebSearch supports auto (Wikipedia + Google News RSS fallback), Google CSE, Serper, Tavily, Brave, and SearXNG', async () => {
+  const mockJson = (obj, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => obj,
+    text: async () => JSON.stringify(obj)
+  });
+  const mockText = (txt, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => txt
+  });
+
+  // 1. Auto mode merges Wikipedia extract + Google News RSS cleanly
+  const autoFetch = async (url) => {
+    if (url.includes('wikipedia.org') && url.includes('list=search')) {
+      return mockJson({ query: { search: [{ pageid: 101, title: 'Ace Combat', snippet: 'Flight game' }] } });
+    }
+    if (url.includes('wikipedia.org') && url.includes('prop=extracts')) {
+      return mockJson({
+        query: {
+          pages: {
+            101: { pageid: 101, title: 'Ace Combat', fullurl: 'https://en.wikipedia.org/wiki/Ace_Combat', extract: 'Ace Combat is a combat flight simulation series.' }
+          }
+        }
+      });
+    }
+    if (url.includes('news.google.com/rss')) {
+      return mockText(
+        '<rss><channel><item><title>Ace Combat 8 Announced</title><link>https://news.google.com/articles/1</link><source>Bandai Namco</source><pubDate>Sun, 13 Dec 2026 GMT</pubDate></item></channel></rss>'
+      );
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+  const autoRes = await runWebSearch('Ace Combat lore overview', 5, { provider: 'auto', fetchImpl: autoFetch });
+  assert.equal(autoRes.provider, 'Wikipedia + Google News');
+  assert.equal(autoRes.results.length, 2);
+  assert.equal(autoRes.results[0].title, 'Ace Combat');
+  assert.match(autoRes.results[0].snippet, /flight simulation/);
+  assert.equal(autoRes.results[1].title, 'Ace Combat 8 Announced');
+
+  // 2. Auto mode still succeeds when one upstream fails
+  const partialAuto = await runWebSearch('Ace Combat', 3, {
+    provider: 'auto',
+    fetchImpl: async (url) => {
+      if (url.includes('wikipedia.org')) throw new Error('wiki down');
+      return autoFetch(url);
+    }
+  });
+  assert.equal(partialAuto.provider, 'Google News');
+  assert.equal(partialAuto.results.length, 1);
+
+  // 3. Google Custom Search API & validation
+  await assert.rejects(() => runWebSearch('test', 3, { provider: 'google-cse' }), /API Key dan Search Engine ID/);
+  const cseRes = await runWebSearch('nori ai', 3, {
+    provider: 'google-cse',
+    apiKey: 'k1',
+    cx: 'cx1',
+    fetchImpl: async (url) => {
+      assert.match(url, /googleapis\.com\/customsearch\/v1/);
+      return mockJson({ items: [{ title: 'Nori AI', link: 'https://github.com/NorisukiNZk/Nori-Ai', snippet: 'Local studio' }] });
+    }
+  });
+  assert.equal(cseRes.provider, 'Google CSE');
+  assert.equal(cseRes.results[0].url, 'https://github.com/NorisukiNZk/Nori-Ai');
+
+  // 4. Serper.dev Google API (answerBox + organic)
+  const serperRes = await runWebSearch('node 24', 3, {
+    provider: 'serper',
+    apiKey: 'sk_test',
+    fetchImpl: async (url, init) => {
+      assert.equal(url, 'https://google.serper.dev/search');
+      assert.equal(init.headers['X-API-KEY'], 'sk_test');
+      return mockJson({
+        answerBox: { title: 'Node 24', answer: 'Built-in sqlite' },
+        organic: [{ title: 'Node.js Docs', link: 'https://nodejs.org', snippet: 'Runtime docs' }]
+      });
+    }
+  });
+  assert.equal(serperRes.results.length, 2);
+  assert.equal(serperRes.results[0].snippet, 'Built-in sqlite');
+
+  // 5. Tavily, Brave, and SearXNG
+  const tavilyRes = await runWebSearch('q', 2, {
+    provider: 'tavily',
+    apiKey: 'tv_1',
+    fetchImpl: async () => mockJson({ results: [{ title: 'T1', url: 'https://a.test', content: 'Tavily text' }] })
+  });
+  assert.equal(tavilyRes.results[0].source, 'Tavily');
+
+  const braveRes = await runWebSearch('q', 2, {
+    provider: 'brave',
+    apiKey: 'br_1',
+    fetchImpl: async () => mockJson({ web: { results: [{ title: 'B1', url: 'https://b.test', description: 'Brave <b>text</b>' }] } })
+  });
+  assert.equal(braveRes.results[0].snippet, 'Brave text');
+
+  const searxRes = await runWebSearch('q', 2, {
+    provider: 'searxng',
+    baseUrl: 'https://searx.local/',
+    fetchImpl: async (url) => {
+      assert.equal(url, 'https://searx.local/search?q=q&format=json');
+      return mockJson({ results: [{ title: 'S1', url: 'https://s.test', content: 'SearXNG snippet' }] });
+    }
+  });
+  assert.equal(searxRes.results[0].source, 'SearXNG');
+
+  // 6. Long multi-word queries relax progressively to core entity terms and never crash on 0 HTTP-200 hits
+  const relaxedRes = await runWebSearch('Ace Combat lore Acepedia wiki history timeline settings', 4, {
+    provider: 'auto',
+    fetchImpl: async (url) => {
+      if (url.includes('srsearch=Ace%20Combat&')) {
+        return mockJson({ query: { search: [{ pageid: 1, title: 'Ace Combat', snippet: 'Flight series' }] } });
+      }
+      if (url.includes('prop=extracts')) {
+        return mockJson({
+          query: { pages: { 1: { pageid: 1, title: 'Ace Combat', fullurl: 'https://en.wikipedia.org/wiki/Ace_Combat', extract: 'Strangereal flight combat lore.' } } }
+        });
+      }
+      if (url.includes('wikipedia.org')) return mockJson({ query: { search: [] } });
+      if (url.includes('news.google.com/rss')) return mockText('<rss><channel></channel></rss>');
+      throw new Error(`Unexpected URL: ${url}`);
+    }
+  });
+  assert.equal(relaxedRes.results.length, 1);
+  assert.equal(relaxedRes.results[0].title, 'Ace Combat');
+
+  const emptyOk = await runWebSearch('zzzxxyyynonexistent123', 3, {
+    provider: 'auto',
+    fetchImpl: async (url) => {
+      if (url.includes('wikipedia.org')) return mockJson({ query: { search: [] } });
+      return mockText('<rss><channel></channel></rss>');
+    }
+  });
+  assert.deepEqual(emptyOk.results, []);
+  assert.match(emptyOk.notice, /2-4 kata kunci/);
+});
+
+test('Act mode disables follow-up thinking, deduplicates repeated pre-tool chatter, nulls tool-call prose, and caps consecutive tool errors', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nori-act-fast-'));
+  fs.writeFileSync(path.join(tmp, 'a.txt'), 'alpha = 1\n', 'utf8');
+  fs.writeFileSync(path.join(tmp, 'b.txt'), 'beta = 2\n', 'utf8');
+
+  let turnCall = 0;
+  const observedThinkingFlags = [];
+  let secondRoundAssistantContent = 'unset';
+
+  const mockLlm = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      turnCall++;
+      observedThinkingFlags.push(payload.chat_template_kwargs?.enable_thinking);
+      if (turnCall === 2) {
+        const prevAssistant = payload.messages.find((m) => m.role === 'assistant' && Array.isArray(m.tool_calls));
+        secondRoundAssistantContent = prevAssistant ? prevAssistant.content : 'missing';
+      }
+
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const sendChunk = (delta, finishReason = null) => {
+        res.write(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: finishReason }] })}\n\n`);
+      };
+
+      if (turnCall === 1) {
+        sendChunk({ content: 'Baik, sekarang mari kita tambahkan event handler dan logika interaktif untuk slider di berkas ini!' });
+        sendChunk(
+          {
+            tool_calls: [
+              {
+                index: 0,
+                id: 'err_1',
+                function: { name: 'edit_file', arguments: JSON.stringify({ path: 'a.txt', target: 'tidak_ada_1', replacement: 'x' }) }
+              }
+            ]
+          },
+          'tool_calls'
+        );
+      } else if (turnCall === 2) {
+        sendChunk({ content: 'Baik, sekarang mari kita tambahkan event handler untuk interaksi slider di berkas ini!' });
+        sendChunk(
+          {
+            tool_calls: [
+              {
+                index: 0,
+                id: 'err_2',
+                function: { name: 'edit_file', arguments: JSON.stringify({ path: 'a.txt', target: 'tidak_ada_2', replacement: 'x' }) }
+              }
+            ]
+          },
+          'tool_calls'
+        );
+      } else if (turnCall === 3) {
+        sendChunk({ content: 'Baik, sekarang mari kita tambahkan event handler dan logika interaktif untuk slider!' });
+        sendChunk(
+          {
+            tool_calls: [
+              {
+                index: 0,
+                id: 'err_3',
+                function: { name: 'edit_file', arguments: JSON.stringify({ path: 'a.txt', target: 'tidak_ada_3', replacement: 'x' }) }
+              }
+            ]
+          },
+          'tool_calls'
+        );
+      } else {
+        sendChunk({ content: 'Target tidak cocok di a.txt, perlu dicek ulang.' }, 'stop');
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+
+  await new Promise((resolve) => mockLlm.listen(0, '127.0.0.1', resolve));
+  const { port } = mockLlm.address();
+
+  const db = createDb(':memory:');
+  try {
+    const chat = db.createChat({ title: 'Fast Act Test', workspacePath: tmp });
+    const proposals = createProposalStore({ db });
+    const runtime = {
+      getActiveInferenceTarget: () => ({
+        provider: 'llama-server',
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: '',
+        model: 'mock-qwen',
+        ctxSize: 8192,
+        hasVision: false,
+        settings: db.getSettings()
+      })
+    };
+    const agent = createAgentService({ db, runtime, proposals });
+
+    await agent.runChatTurn({
+      chatId: chat.id,
+      userText: 'Tambahkan slider sekarang',
+      agentMode: 'act',
+      autoApply: true,
+      enableThinking: true,
+      maxRounds: 10,
+      sendEvent: () => {}
+    });
+
+    // 1. Stopped at round 4 (forced wrap-up after 3 consecutive tool errors) instead of spinning 10 rounds
+    assert.equal(turnCall, 4);
+    // 2. Thinking enabled only on Round 0, disabled automatically on follow-up Act rounds
+    assert.deepEqual(observedThinkingFlags, [true, false, false, false]);
+    // 3. Pre-tool chatter omitted from Act tool-call history to break few-shot mimicry
+    assert.equal(secondRoundAssistantContent, null);
+    // 4. Near-duplicate pre-tool intros deduplicated so saved message keeps only 1 copy + final wrap-up
+    const saved = db.getMessages(chat.id).at(-1);
+    const introMatches = saved.content.match(/Baik, sekarang mari kita tambahkan/g) || [];
+    assert.equal(introMatches.length, 1);
+    assert.match(saved.content, /Target tidak cocok/);
+  } finally {
+    db.close();
+    mockLlm.closeAllConnections?.();
+    await new Promise((resolve) => mockLlm.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Act mode intercepts phantom "klik Setujui" claims when zero tools were called and recovers with a real tool call', async () => {
+  assert.equal(detectPhantomActionClaim('Sini klik **Setujui** buat nge-edit file app.py!'), true);
+  assert.equal(detectPhantomActionClaim('Cek tab Changes dulu sebelum lanjut.'), true);
+  assert.equal(detectPhantomActionClaim('File ini mengatur koneksi SQLite.'), false);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nori-phantom-'));
+  fs.writeFileSync(path.join(tmp, 'main.py'), 'print("lama")\n', 'utf8');
+
+  let callNum = 0;
+  const mockLlm = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      callNum++;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const sendChunk = (delta, finishReason = null) => {
+        res.write(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: finishReason }] })}\n\n`);
+      };
+      if (callNum === 1) {
+        // Model roleplays saying "klik Setujui" without actually emitting any tool_call
+        sendChunk({ content: 'Sini klik **Setujui** buat nge-edit file main.py sekarang!' }, 'stop');
+      } else if (callNum === 2) {
+        // After system nudge, model emits a real edit_file tool_call
+        sendChunk(
+          {
+            tool_calls: [
+              {
+                index: 0,
+                id: 'real_edit',
+                function: {
+                  name: 'edit_file',
+                  arguments: JSON.stringify({ path: 'main.py', target: 'print("lama")', replacement: 'print("baru")' })
+                }
+              }
+            ]
+          },
+          'tool_calls'
+        );
+      } else {
+        sendChunk({ content: 'Usulan edit main.py sudah masuk ke tab Changes, silakan cek diff-nya.' }, 'stop');
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+
+  await new Promise((resolve) => mockLlm.listen(0, '127.0.0.1', resolve));
+  const { port } = mockLlm.address();
+
+  const db = createDb(':memory:');
+  try {
+    const chat = db.createChat({ title: 'Phantom Guard', workspacePath: tmp });
+    const proposals = createProposalStore({ db });
+    const runtime = {
+      getActiveInferenceTarget: () => ({
+        provider: 'llama-server',
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: '',
+        model: 'mock-qwen-9b',
+        ctxSize: 8192,
+        hasVision: false,
+        settings: db.getSettings()
+      })
+    };
+    const agent = createAgentService({ db, runtime, proposals });
+    const events = [];
+
+    await agent.runChatTurn({
+      chatId: chat.id,
+      userText: 'Ubah main.py jadi baru',
+      agentMode: 'act',
+      autoApply: false,
+      sendEvent: (ev, data) => events.push({ ev, data })
+    });
+
+    assert.equal(callNum, 3);
+    assert.equal(events.some((e) => e.ev === 'content_reset'), true);
+    assert.equal(proposals.list(chat.id).length, 1);
+    const saved = db.getMessages(chat.id).at(-1);
+    assert.equal(saved.content.includes('Sini klik **Setujui**'), false);
+    assert.match(saved.content, /Usulan edit main\.py sudah masuk/);
+  } finally {
+    db.close();
+    mockLlm.closeAllConnections?.();
+    await new Promise((resolve) => mockLlm.close(() => resolve()));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -7,13 +7,13 @@
   </p>
 
   <p>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v1.0.3-7D3D41?style=flat-square" alt="Version v1.0.3" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v1.0.4-7D3D41?style=flat-square" alt="Version v1.0.4" /></a>
     <img src="https://img.shields.io/badge/Node.js-%3E%3D24.0-1B181A?style=flat-square&logo=node.js&logoColor=E6DFDD" alt="Node.js >= 24.0" />
     <img src="https://img.shields.io/badge/npm%20Dependencies-0-7D3D41?style=flat-square" alt="Zero npm dependencies" />
     <img src="https://img.shields.io/badge/Storage-SQLite%20WAL%20Built--in-1B181A?style=flat-square&logo=sqlite&logoColor=E6DFDD" alt="SQLite WAL Built-in" />
     <img src="https://img.shields.io/badge/Runtime-llama.cpp%20GGUF%20%7C%20OpenAI%20API-7D3D41?style=flat-square" alt="llama.cpp GGUF and OpenAI API" />
     <img src="https://img.shields.io/badge/Desktop-WPF%20WebView2%20.NET%209-1B181A?style=flat-square&logo=dotnet&logoColor=E6DFDD" alt="WPF WebView2 .NET 9" />
-    <img src="https://img.shields.io/badge/Tests-25%2F25%20Passing-2D5A43?style=flat-square" alt="25 of 25 Tests Passing" />
+    <img src="https://img.shields.io/badge/Tests-28%2F28%20Passing-2D5A43?style=flat-square" alt="28 of 28 Tests Passing" />
   </p>
 
   <p>
@@ -38,7 +38,7 @@ Di sisi model, Nori AI mengendalikan binary lokal `llama-server.exe` (`llama.cpp
 
 | Karakteristik | Fakta Implementasi |
 | :--- | :--- |
-| **Nol Dependensi npm** | Server, database SQLite WAL, dan 25 suite pengujian berjalan murni di Node.js >= 24.0 tanpa `node_modules` dan tanpa bundler frontend. |
+| **Nol Dependensi npm** | Server, database SQLite WAL, dan 28 suite pengujian berjalan murni di Node.js >= 24.0 tanpa `node_modules` dan tanpa bundler frontend. |
 | **Privasi Lokal Penuh** | Kode proyek, riwayat percakapan, dan snapshot rollback hanya tinggal di folder kerja serta `data/nori.db`. |
 | **Dioptimalkan untuk VRAM 4 GB** | Flag default `llama-server` mengunci `-np 1`, Flash Attention (`-fa on`), KV cache `q8_0`, dan menyimpan `mmproj` vision di RAM sistem agar model 4B `Q4_K_M` berjalan lega di GPU 4 GB. |
 | **Keamanan Human-in-the-Loop** | Semua penulisan file melewati sandbox `resolveSafePath()` dan menghasilkan diff per baris yang bisa di-`Undo` bahkan setelah restart. `delete_file` dan `run_command` selalu menunggu persetujuan eksplisit. |
@@ -74,7 +74,7 @@ npm run dev
 # Port kustom di PowerShell
 $env:PORT = 4000; npm start
 
-# Jalankan seluruh 25 tes otomatis
+# Jalankan seluruh 28 tes otomatis
 npm test
 ```
 
@@ -182,7 +182,9 @@ Model lokal berukuran 4B pada GPU 4 GB rentan terhenti karena batas konteks, JSO
 | **HTTP 500 JSON tool terpotong** | `sanitizeToolCallArgs()` mensterilkan argumen terpotong menjadi JSON valid sebelum dikirim ulang ke parser `--jinja` ketat milik `llama-server` sambil meminta model memecah edit ke `edit_file` kecil. | [`src/agent.js`](src/agent.js) |
 | **Jawaban terpotong batas output (`length`)** | Auto-continue 1x tanpa memutus kalimat di tengah; jika masih mentok batas panjang, menandai `truncatedByLength: true` dan memunculkan tombol **Lanjutkan**. | [`src/agent.js`](src/agent.js), [`public/app.js`](public/app.js) |
 | **Tag XML `<tool_call>` bocor di ronde normal** | `extractFallbackXmlToolCalls()` membaca format Qwen3 `<function=...>` maupun JSON-in-XML saat `--jinja` meleset, mengeksekusi tool terkait, dan membersihkan tag mentah dari riwayat. | [`src/agent.js`](src/agent.js) |
-| **Loop repetisi model 4B** | Sampling anti-pengulangan (`repeat_penalty: 1.08`, `presence_penalty: 0.45`, `min_p: 0.05`), `detectRepetitionLoop()` (dengan toleransi blok kode ```` ``` ````), retry 1x non-thinking bila loop terjadi di `<think>`, dan `collapseRepeatedText()`. | [`src/agent.js`](src/agent.js) |
+| **Loop repetisi model 4B & obrolan pra-tool berulang** | Sampling anti-pengulangan (`repeat_penalty: 1.08`, `presence_penalty: 0.45`, `min_p: 0.05`), `detectRepetitionLoop()` (dengan toleransi blok kode ```` ``` ````), retry 1x non-thinking bila loop terjadi di `<think>`, Smart Thinking mode `Act` (nonaktif di ronde `> 0`), `isNearDuplicateNarrative()`, dan `collapseRepeatedText()`. | [`src/agent.js`](src/agent.js) |
+| **HTTP 500 Jinja ketat (`Qwen3.5-9B` / `Llama-3`)** | `consolidateSystemMessages()` menyatukan seluruh pesan `role: 'system'` ke indeks `0` sehingga template Jinja ketat tidak menolak pesan sistem di tengah/akhir percakapan. | [`src/agent.js`](src/agent.js) |
+| **Aksi palsu tanpa memanggil tool** | `detectPhantomActionClaim()` mencegat klaim *"klik Setujui"* / *"sudah aku edit"* saat `0` tool terpanggil di mode `Act`, membersihkan teks via SSE `content_reset`, lalu mengarahkan model memanggil tool nyata. | [`src/agent.js`](src/agent.js), [`public/app.js`](public/app.js) |
 | **Crash VRAM / port bentrok `llama-server`** | Mengunci `-np 1` agar KV cache tidak terbagi, mengecek port bentrok sebelum spawn, mematikan tree proses via `taskkill /T /F` di Windows, dan menerjemahkan log CUDA/VRAM OOM menjadi panduan pemulihan yang jelas. | [`src/runtime.js`](src/runtime.js), [`src/agent.js`](src/agent.js) |
 
 ---
@@ -210,7 +212,7 @@ Seluruh operasi file melewati `resolveSafePath()` untuk mencegah path traversal 
 | `move_file` | Mutasi | Memindahkan atau mengganti nama file dalam sandbox dengan perlindungan anti-timpa (`no-overwrite`). |
 | `delete_file` | Mutasi | Menghapus satu file target (bukan folder); selalu dikecualikan dari `Auto-tulis` dan `Setujui Semua`. |
 | `run_command` | Mutasi | Menjalankan perintah shell satu baris di dalam folder kerja setelah disetujui langsung di UI, dengan batas timeout dan `taskkill /T /F`. |
-| `web_search` | Read-only | Pencarian web opsional lewat DuckDuckGo saat toggle `Web` aktif. |
+| `web_search` | Read-only | Pencarian web multi-provider saat toggle `Web` aktif: mode `auto` tanpa API key (Wikipedia EN/ID + Google News RSS dengan pelonggaran kueri otomatis), atau Google Custom Search API, Serper.dev, Tavily, Brave API, dan SearXNG via **Pengaturan**. |
 
 ### Alur Diff & Rollback Persisten
 
@@ -284,13 +286,13 @@ Nori-Ai/
 │   ├── ChildProcessJob.cs # Terminasi otomatis proses anak via Windows Job Object
 │   └── App.xaml*          # Entrypoint aplikasi WPF
 ├── test/
-│   └── core.test.js       # 25 pengujian unit & integrasi HTTP E2E (node:test)
+│   └── core.test.js       # 28 pengujian unit & integrasi HTTP E2E (node:test)
 ├── DESIGN.md              # Sistem desain, rasio kontras WCAG AA, dan dial gerak
 ├── CHANGELOG.md           # Catatan perubahan tiap rilis
 └── package.json           # Skrip start, dev, test, build:exe (0 dependensi npm)
 ```
 
-Suite pengujian di [`test/core.test.js`](test/core.test.js) mencakup **25 tes otomatis** yang dijalankan dengan `npm test`: proteksi path traversal, pencarian & pembacaan file bernomor baris, edit parsial CRLF, komposisi proposal, `Auto-tulis`, `Undo` persisten lintas restart, `get_system_info`, pemangkasan konteks + overhead token skema tool, approval `run_command`, isolasi mode `Plan`, aksi massal proposal, sanitasi JSON terpotong, wrap-up ronde terakhir, diff file besar, pemutus loop streaming, Auto-Compact `>= 80%`, retry HTTP 503, stall watchdog, penyimpanan progres parsial, diagnostik VRAM OOM, recovery HTTP 400 `n_ctx`, auto-continue `finish_reason=length`, fallback XML `<tool_call>`, retry loop `<think>`, dan deteksi port bentrok `llama-server`.
+Suite pengujian di [`test/core.test.js`](test/core.test.js) mencakup **28 tes otomatis** yang dijalankan dengan `npm test`: proteksi path traversal, pencarian & pembacaan file bernomor baris, edit parsial CRLF, komposisi proposal, `Auto-tulis`, `Undo` persisten lintas restart, `get_system_info`, pemangkasan konteks + overhead token skema tool + aturan Jinja `system` indeks 0, approval `run_command`, isolasi mode `Plan`, aksi massal proposal, sanitasi JSON terpotong, wrap-up ronde terakhir, diff file besar, pemutus loop streaming, Auto-Compact `>= 80%`, retry HTTP 503, stall watchdog, penyimpanan progres parsial, diagnostik VRAM OOM, recovery HTTP 400 `n_ctx`, auto-continue `finish_reason=length`, fallback XML `<tool_call>`, retry loop `<think>`, deteksi port bentrok `llama-server`, pencarian web multi-provider (`auto`/Google CSE/Serper/Tavily/Brave/SearXNG + pelonggaran kueri), Smart Thinking + deduplikasi pengantar mode `Act`, dan pencegahan klaim aksi palsu.
 
 ---
 

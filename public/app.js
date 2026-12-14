@@ -1561,6 +1561,18 @@ async function sendMessage({ content, regenerate = false } = {}) {
         liveEl.querySelector('[data-live-think]').textContent = liveThinking;
         liveEl.querySelector('[data-live-think-len]').textContent = `${liveThinking.length} karakter`;
         scrollChatToBottom();
+      } else if (evName === 'content_reset') {
+        setLiveBadge('Memanggil tool');
+        liveContent = data.content || '';
+        const contentEl = liveEl.querySelector('[data-live-content]');
+        if (liveContent) {
+          contentEl.classList.remove('is-waiting');
+          contentEl.innerHTML = renderMarkdown(liveContent);
+        } else {
+          contentEl.classList.add('is-waiting');
+          contentEl.innerHTML = '<p class="muted-text waiting-copy">Memastikan pemanggilan tool...</p>';
+        }
+        scrollChatToBottom();
       } else if (evName === 'content') {
         setLiveBadge('Menulis');
         liveContent += data.delta || '';
@@ -2386,6 +2398,18 @@ async function refreshRuntimeAndModels() {
 }
 
 // --- Settings Form ---
+function syncWebSearchFieldsVisibility() {
+  const provider = $('#setWebSearchProvider')?.value || 'auto';
+  const needsKey = ['google-cse', 'serper', 'tavily', 'brave'].includes(provider);
+  const needsCx = provider === 'google-cse';
+  const needsUrl = provider === 'searxng';
+  const row = $('#webSearchCredsRow');
+  if (row) row.hidden = !(needsKey || needsCx || needsUrl);
+  if ($('#webSearchApiKeyField')) $('#webSearchApiKeyField').hidden = !needsKey;
+  if ($('#webSearchCxField')) $('#webSearchCxField').hidden = !needsCx;
+  if ($('#webSearchBaseUrlField')) $('#webSearchBaseUrlField').hidden = !needsUrl;
+}
+
 function populateSettingsForm() {
   const s = state.settings;
   if (!s) return;
@@ -2393,6 +2417,11 @@ function populateSettingsForm() {
   $('#setSystemPrompt').value = s.systemPrompt || '';
   $('#setTemperature').value = String(s.temperature ?? 0.6);
   $('#setMaxTokens').value = String(s.maxTokens ?? 4096);
+  if ($('#setWebSearchProvider')) $('#setWebSearchProvider').value = s.webSearchProvider || 'auto';
+  if ($('#setWebSearchApiKey')) $('#setWebSearchApiKey').value = s.webSearchApiKey || '';
+  if ($('#setWebSearchCx')) $('#setWebSearchCx').value = s.webSearchCx || '';
+  if ($('#setWebSearchBaseUrl')) $('#setWebSearchBaseUrl').value = s.webSearchBaseUrl || '';
+  syncWebSearchFieldsVisibility();
 }
 
 // --- Modals (Memory & Workspace) ---
@@ -3183,7 +3212,10 @@ function bindEvents() {
 
     if (e.target.closest('[data-exec-plan]')) {
       setAgentMode('act');
-      sendMessage({ content: 'Rencana disetujui. Silakan jalankan tahap sesuai rencana di atas.' });
+      sendMessage({
+        content:
+          'Rencana disetujui. Langsung eksekusi perubahan sekarang tanpa mengulang penjelasan rencana atau meminta saya mengetik lanjutkan.'
+      });
       return;
     }
 
@@ -3442,6 +3474,8 @@ function bindEvents() {
     }
   });
 
+  $('#setWebSearchProvider')?.addEventListener('change', syncWebSearchFieldsVisibility);
+
   $('#settingsForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
@@ -3451,7 +3485,11 @@ function bindEvents() {
           defaultWorkspace: $('#setDefaultWorkspace').value.trim(),
           systemPrompt: $('#setSystemPrompt').value,
           temperature: Number($('#setTemperature').value) || 0.6,
-          maxTokens: Number($('#setMaxTokens').value) || 4096
+          maxTokens: Number($('#setMaxTokens').value) || 4096,
+          webSearchProvider: $('#setWebSearchProvider')?.value || 'auto',
+          webSearchApiKey: $('#setWebSearchApiKey')?.value.trim() || '',
+          webSearchCx: $('#setWebSearchCx')?.value.trim() || '',
+          webSearchBaseUrl: $('#setWebSearchBaseUrl')?.value.trim() || ''
         })
       });
       showToast('Pengaturan disimpan.', 'ok');
